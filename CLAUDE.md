@@ -1,0 +1,79 @@
+# FileSync
+
+A Windows backup tool similar to SyncToy's "Echo" mode. It keeps a backup folder in sync with a source folder (music and photo libraries) on a schedule. It is written in Python 3.14, with a PySide6 GUI and system tray app, and runs automatically through Windows Task Scheduler.
+
+## Non-negotiable rules
+
+1. **The source is never modified.** No writes, renames, deletes, timestamp or attribute changes, and no marker, lock or state files on the source drive.
+   - Only `src/filesync/source.py` may receive source paths, and it exposes read-only operations only (`scan()`, and `open_read()` which opens files with `'rb'`).
+   - Never pass a source path to any function that writes.
+   - Source drive identity uses the volume serial number, stored in config, never a file on the source.
+   - `open_read()` opens files with `CreateFileW(GENERIC_READ)`, sharing read, write and delete, so the OS refuses writes through the handle and other programs are never blocked. Keep it that way. Plain `open()` also loses the Windows error code, so "in use" can't be told apart from "access denied".
+2. **All writes go through `src/filesync/dest.py` (DestWriter).** Every operation resolves the real target path (following junctions and symlinks) and must fail if the target is outside the backup root or inside the source root. Never call `os.remove`, `shutil.move`, `os.replace` or similar directly anywhere else. The only exceptions are FileSync's own state in the app-data folder (`appdata.py`, `history.py`, `lock.py`, `scheduler.py`'s task XML). `tests/test_safety.py::test_no_module_outside_dest_and_appdata_calls_write_apis` enforces this. User-chosen output paths (CSV export, quarantine "copy out") must pass `safety.ensure_outside_sources` or go through a DestWriter.
+3. **Nothing is ever hard-deleted from the backup during a sync.** Deleted and replaced backup files go to `<backup>\_SyncTrash\<YYYY-MM-DD>\...` and are recorded in the quarantine manifest. Permanent deletion happens only through the Quarantine review (GUI or `filesync quarantine delete`) after the user confirms. Auto-purge is opt-in and off by default.
+4. **Preview has no side effects.** Planning and previewing must not write to either side.
+5. **An unreadable source item is never treated as deleted.** A file or folder that is locked, access-denied, cloud-only or encrypted is reported as skipped, and its backup copy (or the whole backup subtree) is left untouched.
+6. **Safety guards abort the run rather than guess.** These are: source missing or empty; drive identity mismatch; mass quarantine over the threshold (more than the larger of 500 files or 5%); not enough disk space; source and backup paths that overlap or nest.
+
+## Layout
+
+- `src/filesync/` — the engine. It has no Qt imports, so it can run headless from Task Scheduler.
+  - `config.py`: folder pairs, stored in `%APPDATA%\FileSync\config.json`. `appdata.py` locates the app-data folder (`FILESYNC_HOME` overrides it; the tests use this).
+  - `engine.py`: `preview()`, `preview_all()` (which adds up disk space for pairs on the same drive) and `run()`. The CLI, the scheduled task and the GUI all go through these.
+  - `winfs.py`: ctypes helpers for long paths, attributes, volume info and resolved-path comparisons.
+  - `source.py`, `dest.py`: the read-only source gateway and the guarded backup writer.
+  - `scanner.py`, `planner.py`, `executor.py`: scan both sides, compare them into a plan (Copy, Update, Move, Quarantine, Attributes), and carry out the plan.
+  - `quarantine.py`: the quarantine manifest (SQLite, mirrored to `_SyncTrash\manifest.json`), with delete-selected and "copy out" to a folder outside every source. There is no "restore to backup": the next echo run would quarantine the file again, and FileSync never restores into a source.
+  - `space.py`: destination disk-space estimate and warnings.
+  - `safety.py`, `lock.py`, `history.py`: pre-run checks, per-pair locks, and run history (SQLite in `%APPDATA%\FileSync`).
+  - `scheduler.py`: creates and removes the Windows scheduled task via `schtasks.exe`.
+  - `cli.py`: `filesync preview|run|status|quarantine|schedule`.
+- `src/filesync/gui/` — the PySide6 app: main window, preview dialog, quarantine view, history and tray. The engine runs in a `QThread` worker.
+- `tests/` — the pytest suite. `test_gui_smoke.py` runs Qt offscreen. To render screenshots offscreen, set `QT_QPA_FONTDIR=C:\Windows\Fonts`, otherwise text draws as boxes.
+
+## Granular approval
+
+`engine.run(..., only={...})` applies only the chosen categories from `planner.ACTION_CATEGORIES`, using `Plan.restricted()`. In the GUI, the preview window's summary rows are the approval controls (multi-select, and clicking a row toggles it). With no rows selected, the "I have reviewed the quarantine list" box approves everything. On the CLI, use `filesync run <pair> --only new,moved`.
+
+Rules:
+- "updated" always includes quarantining the old versions.
+- The mass-removal stop only applies when `quarantine_deleted` is approved.
+- The space check uses only the approved changes.
+- The full plan must still match the preview (`expected_summary`).
+
+**Quarantine batches:** `safety.quarantine_limit()` is the per-run limit: the larger of the count setting and the percentage setting, capped at half the backup. When deleted-from-source files exceed it, `planner.quarantine_batches()` splits them into batches no larger than the limit, in path order, keeping each folder in one batch where possible. `engine.run(quarantine_rels=...)` runs one batch, and needs no confirmation as long as that batch is within the limit.
+
+Batches are interactive only. In the GUI, the preview runs again after each batch so the next one can be reviewed. On the CLI, use `run --only quarantine_deleted --batch`. Scheduled runs never batch automatically: they still stop with `needs_review`. Otherwise a drive that is unplugged or only partly connected would get its backup emptied a batch at a time.
+
+## Run order inside `executor.execute`
+
+Remove stale `.filesync-tmp` files → quarantine files deleted from the source → moves → updates → remove folders → create folders → copy new files → attribute updates.
+
+For an update, the new copy is **staged first**. The old version is quarantined only after the source has been read successfully, so a locked source file never costs you the backup copy.
+
+## Sync semantics
+
+- New in source → copy. Size differs, or modified time differs by more than 2 seconds (FAT/exFAT tolerance) → update. The old backup version is quarantined first. Only attributes differ → attribute update, no recopy.
+- In the backup but not in the source → first try rename/move detection (same size and modified time, plus a partial hash) and move the file within the backup. Otherwise quarantine it.
+- Copies are written to a `.tmp` file, then `os.replace` puts them in place, and modified times are preserved.
+- Excluded: `_SyncTrash`, `.filesync-id`, `Thumbs.db`, `desktop.ini`, `$RECYCLE.BIN`, `System Volume Information`, `*.tmp`, `~$*`. Reparse points (junctions and symlinks) in the source are skipped.
+- Paths use the `\\?\` prefix to support long paths.
+
+## Commands
+
+```powershell
+python -m venv .venv; .venv\Scripts\Activate.ps1
+pip install -e ".[dev]"
+pytest                                # full test suite
+filesync preview <pair>               # dry run with counts, sizes and space check
+filesync run <pair> | --all
+filesync-gui                          # GUI and tray app (--minimized for startup)
+schtasks /Query /TN FileSync\Nightly /V
+```
+
+## Testing rules
+
+- Every engine test uses the source-snapshot fixture: paths, sizes, modified times, attributes and SHA-256 are recorded before the test and asserted unchanged afterwards. Do not add engine tests without it.
+- Use `tmp_path` folders only. Never point tests at real drives (F:, H:, K:, M:, V: hold real data).
+- Mock `shutil.disk_usage` for disk-space tests.
+- When testing manually against real libraries, run `preview` first and review it before `run`.

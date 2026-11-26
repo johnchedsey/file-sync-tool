@@ -1,0 +1,399 @@
+"""Preview: counts and sizes per change, drill-down lists, a disk-space panel and granular approval.
+
+How approval works:
+- Click rows in the summary to approve those kinds of change. Click again to deselect.
+  Several rows can be selected. "Run" then performs only those changes.
+- With no rows selected, ticking "I have reviewed the quarantine list" approves every change.
+- Info rows (unchanged, kept, skipped, old versions) can be clicked to see their files,
+  but they can't be selected.
+"""
+
+from __future__ import annotations
+
+import csv
+import os
+
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QColor, QFont
+from PySide6.QtWidgets import (
+    QCheckBox, QComboBox, QDialog, QFileDialog, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox,
+    QPushButton, QSplitter, QTableWidget, QVBoxLayout, QWidget,
+)
+
+from ..engine import PreviewResult
+from ..planner import Plan
+from ..safety import SafetyError, ensure_outside_sources
+from .common import LEVEL_COLORS, fmt_bytes, item, text_color
+
+# (key, label, approvable)
+ROWS = [
+    ("new", "New files (copy)", True),
+    ("updated", "Updated files", True),
+    ("moved", "Moved / renamed", True),
+    ("quarantine_deleted", "To quarantine: deleted from source", True),
+    ("quarantine_replaced", "To quarantine: old versions (included with Updated files)", False),
+    ("attributes", "Attribute changes only", True),
+    ("folders_create", "Folders to create", True),
+    ("folders_remove", "Folders to remove (if empty)", True),
+    ("unchanged", "Unchanged", False),
+    ("protected", "Kept: source location unreadable", False),
+    ("skipped", "Skipped in source (in use, access denied, cloud-only…)", False),
+]
+LABELS = {k: lbl for k, lbl, _ in ROWS}
+KEY_ROLE = Qt.ItemDataRole.UserRole
+
+
+def detail_rows(plan: Plan, key: str) -> list[tuple[str, int, str]]:
+    """(path, size, note) rows for one summary line."""
+    if key == "new":
+        return [(c.entry.rel, c.entry.size, "") for c in plan.copies]
+    if key == "updated":
+        return [(u.entry.rel, u.entry.size, f"backup: {fmt_bytes(u.old.size)}") for u in plan.updates]
+    if key == "moved":
+        return [(m.entry.rel, m.entry.size, f"from {m.old.rel}") for m in plan.moves]
+    if key == "quarantine_deleted":
+        return [(q.old.rel, q.old.size, "") for q in plan.quarantines]
+    if key == "quarantine_replaced":
+        return [(u.old.rel, u.old.size, "old version") for u in plan.updates]
+    if key == "attributes":
+        return [(a.entry.rel, 0, f"{a.old_attrs:#x} → {a.entry.attrs:#x}") for a in plan.attrs]
+    if key == "protected":
+        return [(p.rel, p.size, "left untouched") for p in plan.protected]
+    if key == "skipped":
+        return [(s.rel + ("\\" if s.is_dir else ""), 0, s.reason) for s in plan.skipped]
+    if key == "folders_create":
+        return [(d, 0, "") for d in plan.mkdirs]
+    if key == "folders_remove":
+        return [(d, 0, "if empty") for d in plan.rmdirs]
+    return []
+
+
+class PreviewDialog(QDialog):
+    #: pair, expected plan summary, allow mass removal, approved categories (None = everything),
+    #: quarantine batch paths (None = all)
+    run_requested = Signal(object, dict, bool, object, object)
+
+    def __init__(self, results: list[PreviewResult], source_roots: list[str], parent=None,
+                 preselect: list[str] | None = None):
+        super().__init__(parent)
+        self.source_roots = source_roots
+        self.preselect = preselect or []
+        self.batches: list = []
+        self.setWindowTitle("Preview" if len(results) > 1 else f"Preview: {results[0].pair.name}")
+        self.resize(1000, 760)
+        self.results = results
+        self.current: PreviewResult = results[0]
+        self.current_key = "new"
+
+        lay = QVBoxLayout(self)
+        if len(results) > 1:
+            pick = QHBoxLayout()
+            pick.addWidget(QLabel("Folder pair:"))
+            self.pair_box = QComboBox()
+            for r in results:
+                self.pair_box.addItem(r.pair.name + ("  (blocked)" if r.blocking else ""))
+            self.pair_box.currentIndexChanged.connect(lambda i: self._show(self.results[i]))
+            pick.addWidget(self.pair_box, 1)
+            lay.addLayout(pick)
+
+        self.header = QLabel()
+        self.header.setWordWrap(True)
+        lay.addWidget(self.header)
+        self.space_label = QLabel()
+        self.space_label.setWordWrap(True)
+        self.space_label.setTextFormat(Qt.TextFormat.RichText)
+        lay.addWidget(self.space_label)
+
+        hint = QLabel(
+            "Click rows to approve those changes (click again to deselect; several rows can be selected). "
+            "With no rows selected, tick the box below to approve all changes."
+        )
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: gray")
+        lay.addWidget(hint)
+
+        self.batch_bar = QWidget()
+        bl = QHBoxLayout(self.batch_bar)
+        bl.setContentsMargins(0, 0, 0, 0)
+        self.batch_label = QLabel()
+        bl.addWidget(self.batch_label)
+        self.batch_box = QComboBox()
+        self.batch_box.currentIndexChanged.connect(self._batch_changed)
+        bl.addWidget(self.batch_box, 1)
+        lay.addWidget(self.batch_bar)
+
+        split = QSplitter(Qt.Orientation.Vertical)
+        self.summary = QTableWidget(0, 3)
+        self.summary.setHorizontalHeaderLabels(["Change", "Count", "Size"])
+        self.summary.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.summary.verticalHeader().hide()
+        self.summary.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self.summary.setSelectionMode(QTableWidget.SelectionMode.MultiSelection)  # click toggles a row
+        self.summary.itemSelectionChanged.connect(self._update_buttons)
+        self.summary.itemClicked.connect(self._row_clicked)
+        split.addWidget(self.summary)
+
+        detail = QWidget()
+        dl = QVBoxLayout(detail)
+        dl.setContentsMargins(0, 0, 0, 0)
+        frow = QHBoxLayout()
+        self.detail_title = QLabel()
+        frow.addWidget(self.detail_title)
+        frow.addStretch()
+        self.filter = QLineEdit()
+        self.filter.setPlaceholderText("Filter paths…")
+        self.filter.textChanged.connect(self._fill_detail)
+        frow.addWidget(self.filter, 1)
+        dl.addLayout(frow)
+        self.detail = QTableWidget(0, 3)
+        self.detail.setHorizontalHeaderLabels(["Path", "Size", "Note"])
+        self.detail.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.detail.verticalHeader().hide()
+        self.detail.setSortingEnabled(True)
+        dl.addWidget(self.detail)
+        split.addWidget(detail)
+        split.setSizes([360, 340])
+        lay.addWidget(split, 1)
+
+        self.selection_label = QLabel()
+        self.selection_label.setWordWrap(True)
+        lay.addWidget(self.selection_label)
+        self.reviewed = QCheckBox()
+        self.reviewed.toggled.connect(self._update_buttons)
+        lay.addWidget(self.reviewed)
+
+        btns = QHBoxLayout()
+        self.export_btn = QPushButton("Export CSV…")
+        self.export_btn.clicked.connect(self._export)
+        btns.addWidget(self.export_btn)
+        self.clear_btn = QPushButton("Clear selection")
+        self.clear_btn.clicked.connect(self.summary.clearSelection)
+        btns.addWidget(self.clear_btn)
+        btns.addStretch()
+        self.run_btn = QPushButton()
+        self.run_btn.setDefault(True)
+        self.run_btn.clicked.connect(self._run)
+        close = QPushButton("Close")
+        close.clicked.connect(self.reject)
+        btns.addWidget(self.run_btn)
+        btns.addWidget(close)
+        lay.addLayout(btns)
+        self._show(results[0])
+
+    # ------------------------------------------------------------------ display
+    def _show(self, pr: PreviewResult) -> None:
+        self.current = pr
+        p = pr.pair
+        self.header.setText(f"<b>{p.name}</b>: {p.source}  →  {p.backup}")
+        self.reviewed.setChecked(False)
+        self.reviewed.setText(
+            "I have reviewed the quarantine list"
+            + (" and allow this large removal" if pr.mass_delete else "")
+            + ". With no rows selected, this approves all changes."
+        )
+        self.summary.blockSignals(True)
+        self.summary.clearSelection()
+        self.summary.blockSignals(False)
+        self._setup_batches(pr)
+        if pr.error:
+            self.space_label.setText(f"<span style='color:{text_color('red', self)}'><b>Blocked:</b> {pr.error.message}</span>")
+            self.summary.setRowCount(0)
+            self.detail.setRowCount(0)
+            self._update_buttons()
+            return
+        plan = pr.plan
+        assert plan is not None
+        s = plan.summary()
+        counts = dict(s["files"])
+        counts["skipped"] = [len(plan.skipped), 0]
+        counts["folders_create"] = [s["folders"]["create"], 0]
+        counts["folders_remove"] = [s["folders"]["remove"], 0]
+        self.summary.setRowCount(len(ROWS))
+        info_font = QFont(self.summary.font())
+        info_font.setItalic(True)
+        first_nonzero = None
+        for i, (key, label, approvable) in enumerate(ROWS):
+            n, b = counts[key]
+            cells = [item(label, key), item(f"{n:,}", align_right=True), item(fmt_bytes(b) if b else "", align_right=True)]
+            selectable = approvable and n > 0
+            for c, cell in enumerate(cells):
+                if not selectable:
+                    cell.setFlags(Qt.ItemFlag.ItemIsEnabled)  # clickable for details, never approvable
+                    cell.setForeground(QColor("gray"))
+                    if not approvable:
+                        cell.setFont(info_font)
+                self.summary.setItem(i, c, cell)
+            if first_nonzero is None and approvable and n > 0:
+                first_nonzero = key
+        parts = []
+        if pr.space:
+            sp = pr.space
+            swatch = LEVEL_COLORS[sp.level]
+            color = text_color(sp.level, self)
+            parts.append(
+                f"<span style='color:{swatch}'>■</span> <b>Disk space on {sp.volume}</b> ({sp.fs_name}): "
+                f"{fmt_bytes(sp.free)} free of {fmt_bytes(sp.total)}. All changes need {fmt_bytes(sp.needed)} "
+                f"(peak {fmt_bytes(sp.peak)}), leaving {fmt_bytes(sp.free_after)}."
+            )
+            parts += [f"<span style='color:{color if i == 0 else 'inherit'}'>• {m}</span>" for i, m in enumerate(sp.messages)]
+        if pr.mass_delete:
+            parts.append(f"<span style='color:{text_color('amber', self)}'><b>Needs review:</b> {pr.mass_delete}</span>")
+        parts.append(f"<span style='color:gray'>NTFS last-access updates: {pr.last_access}</span>")
+        self.space_label.setText("<br>".join(parts))
+        self.current_key = first_nonzero or "unchanged"
+        for key in self.preselect:  # e.g. reopening after a batch: keep the same rows approved
+            r = next((i for i, (k, _, _) in enumerate(ROWS) if k == key), None)
+            if r is not None and self.summary.item(r, 0).flags() & Qt.ItemFlag.ItemIsSelectable:
+                self.summary.selectRow(r)
+                self.current_key = key
+        self.detail_title.setText(LABELS[self.current_key])
+        self._fill_detail()
+        self._update_buttons()
+
+    # ------------------------------------------------------------------ batches
+    def _setup_batches(self, pr: PreviewResult) -> None:
+        from ..planner import quarantine_batches
+
+        plan = pr.plan
+        self.batch_box.blockSignals(True)
+        self.batch_box.clear()
+        self.batches = []
+        if plan is not None and pr.quarantine_limit and len(plan.quarantines) > pr.quarantine_limit:
+            self.batches = quarantine_batches(plan.quarantines, pr.quarantine_limit)
+            n = len(self.batches)
+            for i, b in enumerate(self.batches):
+                first = os.path.dirname(b[0].old.rel) or "(top folder)"
+                last = os.path.dirname(b[-1].old.rel) or "(top folder)"
+                span = first if first == last else f"{first}  …  {last}"
+                size = sum(q.old.size for q in b)
+                self.batch_box.addItem(f"Batch {i + 1} of {n}: {len(b):,} files, {fmt_bytes(size)}  ({span})")
+            self.batch_box.addItem(f"All {len(plan.quarantines):,} files at once (needs the review box ticked)")
+            self.batch_label.setText(
+                f"<b>Quarantine is over the {pr.quarantine_limit:,}-file limit for one run.</b> Approve it in batches:"
+            )
+        self.batch_box.blockSignals(False)
+        self.batch_bar.setVisible(bool(self.batches))
+
+    def _batch_index(self) -> int | None:
+        """Index of the chosen batch, or None for 'all at once' or when there are no batches."""
+        if not self.batches:
+            return None
+        i = self.batch_box.currentIndex()
+        return i if 0 <= i < len(self.batches) else None
+
+    def _batch_changed(self) -> None:
+        r = next(i for i, (k, _, _) in enumerate(ROWS) if k == "quarantine_deleted")
+        cell = self.summary.item(r, 0)
+        if cell is not None and cell.flags() & Qt.ItemFlag.ItemIsSelectable and not self.summary.item(r, 0).isSelected():
+            self.summary.selectRow(r)  # choosing a batch approves the quarantine row
+        self.current_key = "quarantine_deleted"
+        self.detail_title.setText(LABELS[self.current_key])
+        self._fill_detail()
+        self._update_buttons()
+
+    def _row_clicked(self, it) -> None:
+        key = self.summary.item(it.row(), 0).data(KEY_ROLE)
+        self.current_key = key
+        self.detail_title.setText(LABELS[key])
+        self._fill_detail()
+
+    def _fill_detail(self) -> None:
+        if not self.current.plan:
+            return
+        needle = self.filter.text().lower()
+        bi = self._batch_index()
+        if self.current_key == "quarantine_deleted" and bi is not None:
+            title = f"{LABELS[self.current_key]}: batch {bi + 1} of {len(self.batches)}"
+            self.detail_title.setText(title)
+            source = [(q.old.rel, q.old.size, f"batch {bi + 1}") for q in self.batches[bi]]
+        else:
+            source = detail_rows(self.current.plan, self.current_key)
+        rows = [r for r in source if needle in r[0].lower()]
+        self.detail.setSortingEnabled(False)
+        self.detail.setRowCount(min(len(rows), 20000))
+        for i, (path, size, note) in enumerate(rows[:20000]):
+            self.detail.setItem(i, 0, item(path))
+            self.detail.setItem(i, 1, item(fmt_bytes(size) if size else "", align_right=True))
+            self.detail.setItem(i, 2, item(note))
+        self.detail.setSortingEnabled(True)
+
+    # ------------------------------------------------------------------ approval
+    def selected_categories(self) -> list[str]:
+        keys = {self.summary.item(ix.row(), 0).data(KEY_ROLE) for ix in self.summary.selectionModel().selectedRows()}
+        return [k for k, _, approvable in ROWS if approvable and k in keys]
+
+    def _update_buttons(self) -> None:
+        pr = self.current
+        plan = pr.plan
+        sel = self.selected_categories()
+        self.clear_btn.setEnabled(bool(sel))
+        if pr.blocking or plan is None:
+            self.run_btn.setText("Run")
+            self.run_btn.setEnabled(False)
+            self.selection_label.setText("")
+            return
+        if plan.is_empty:
+            self.run_btn.setText("Nothing to do")
+            self.run_btn.setEnabled(False)
+            self.selection_label.setText("The backup is already up to date.")
+            return
+        if sel:
+            batch = self._batch_rels() if "quarantine_deleted" in sel else None
+            sub = plan.restricted(set(sel), batch)
+            n = sum(sub.category_count(c) for c in sel)
+            to_write = sum(c.entry.size for c in sub.copies) + sum(u.entry.size for u in sub.updates)
+            needs_mass_ok = bool(pr.mass_delete) and "quarantine_deleted" in sel and batch is None
+            label = f"Sync selected ({n:,} changes)"
+            if batch is not None:
+                label = f"Sync selected ({n:,} changes, quarantine batch {self._batch_index() + 1} of {len(self.batches)})"
+            self.run_btn.setText(label)
+            self.run_btn.setEnabled(not needs_mass_ok or self.reviewed.isChecked())
+            names = [LABELS[c] for c in sel]
+            if batch is not None:
+                names = [f"{LABELS[c]} (batch {self._batch_index() + 1} of {len(self.batches)}, {len(batch):,} files)"
+                         if c == "quarantine_deleted" else LABELS[c] for c in sel]
+            text = "<b>Approved:</b> " + ", ".join(names) + f". {n:,} changes, {fmt_bytes(to_write)} to write."
+            if needs_mass_ok and not self.reviewed.isChecked():
+                text += f" <span style='color:{text_color('amber', self)}'>Tick the box to allow the large removal.</span>"
+            self.selection_label.setText(text)
+        else:
+            self.run_btn.setText("Sync all changes")
+            self.run_btn.setEnabled(self.reviewed.isChecked())
+            self.selection_label.setText(
+                "No rows selected. Tick the box to approve <b>all</b> changes." if not self.reviewed.isChecked()
+                else "<b>All changes approved.</b>"
+            )
+
+    def _batch_rels(self) -> set[str] | None:
+        bi = self._batch_index()
+        return None if bi is None else {q.old.rel for q in self.batches[bi]}
+
+    def _run(self) -> None:
+        pr = self.current
+        assert pr.plan is not None
+        sel = self.selected_categories()
+        only = sel or None
+        batch = self._batch_rels() if "quarantine_deleted" in sel else None
+        allow_mass = bool(pr.mass_delete) and self.reviewed.isChecked() and batch is None
+        self.run_requested.emit(pr.pair, pr.plan.summary(), allow_mass, only, batch)
+        self.accept()
+
+    def _export(self) -> None:
+        path, _ = QFileDialog.getSaveFileName(self, "Export preview", os.path.expanduser("~/filesync-preview.csv"), "CSV (*.csv)")
+        if not path:
+            return
+        try:
+            ensure_outside_sources(path, self.source_roots)
+        except SafetyError as e:
+            QMessageBox.warning(self, "Not allowed", e.message)
+            return
+        with open(path, "w", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            w.writerow(["pair", "change", "path", "size", "note"])
+            for r in self.results:
+                if r.plan:
+                    for key, label, _ in ROWS:
+                        if key == "unchanged":
+                            continue
+                        for p, size, note in detail_rows(r.plan, key):
+                            w.writerow([r.pair.name, label, p, size, note])

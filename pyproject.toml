@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "filesync"
+version = "0.1.0"
+description = "SyncToy-style Echo backup tool for Windows with quarantine and source protection"
+requires-python = ">=3.12"
+dependencies = []
+
+[project.optional-dependencies]
+gui = ["PySide6>=6.8"]
+dev = ["pytest>=8"]
+
+[project.scripts]
+filesync = "filesync.cli:main"
+
+[project.gui-scripts]
+filesync-gui = "filesync.gui.app:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
