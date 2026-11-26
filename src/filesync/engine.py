@@ -159,6 +159,44 @@ def preview_all(cfg: AppConfig, conn: sqlite3.Connection) -> list[PreviewResult]
     return results
 
 
+def _outcome_message(phase, partial, effective, quarantine_rels, plan, pr, res, space_report) -> tuple[str, str]:
+    """Status and a plain-language message saying what the run did and why it isn't plain OK."""
+    d = res.done
+    # Why the status isn't plain OK: each reason is spelled out, never just a count.
+    concerns: list[str] = []
+    if res.failed:
+        concerns.append(f"{len(res.failed):,} items failed (see the log)")
+    skipped = len(res.skipped) + len(pr.plan.skipped)
+    if skipped:
+        concerns.append(f"{skipped:,} source items skipped because they couldn't be read (in use, access denied, cloud-only…)")
+    if plan.write_bytes() and space_report.level != space.GREEN and space_report.messages:
+        concerns.append(space_report.messages[0])
+    status = history.ERRORS if res.failed else history.WARNINGS if concerns else history.OK
+
+    if phase == "clear":
+        what = (f"Quarantine step done: {d['quarantined']:,} quarantined, {d['moved']:,} moved, "
+                f"{d['folders_removed']:,} folders removed")
+    elif phase == "write":
+        what = (f"Write step done: {d['copied']:,} new, {d['updated']:,} updated, "
+                f"{space.fmt_bytes(d['bytes_copied'])} written")
+    elif partial or quarantine_rels is not None:
+        cats = sorted(effective, key=ACTION_CATEGORIES.index)
+        labels = [CATEGORY_LABELS[c] for c in cats if c != "quarantine_deleted" or quarantine_rels is None]
+        if quarantine_rels is not None and "quarantine_deleted" in cats:
+            remaining = len(pr.plan.quarantines) - d["quarantined"]
+            labels.append(f"quarantine batch of {len(plan.quarantines):,}; {remaining:,} still to review")
+        what = "Partial sync, only: " + ", ".join(labels)
+    else:
+        what = ("Backup is up to date" if not concerns else
+                f"Sync done: {d['copied']:,} new, {d['updated']:,} updated, {d['quarantined']:,} quarantined")
+    left = [c for c in PHASES[phase] if c not in effective and pr.plan.category_count(c)]
+    if left:
+        what += "; not approved yet: " + ", ".join(CATEGORY_LABELS[c] for c in left)
+    if concerns:
+        what += ". Warning: " + " ".join(concerns) if status == history.WARNINGS else ". " + " ".join(concerns)
+    return status, what
+
+
 def run(
     pair: FolderPair,
     cfg: AppConfig,
@@ -261,32 +299,7 @@ def run(
             )
             if res.cancelled:
                 return done(history.ABORTED, "Cancelled by user.", pr, res, summary)
-            if res.failed:
-                status, msg = history.ERRORS, f"{len(res.failed)} items failed"
-            elif res.skipped or pr.plan.skipped or (plan.write_bytes() and space_report.level != space.GREEN):
-                status, msg = history.WARNINGS, f"{len(res.skipped) + len(pr.plan.skipped)} items skipped"
-            else:
-                status, msg = history.OK, "Backup is up to date"
-            if phase == "clear":
-                d = res.done
-                msg = (f"Quarantine step done: {d['quarantined']:,} quarantined, {d['moved']:,} moved, "
-                       f"{d['folders_removed']:,} folders removed")
-                if res.failed:
-                    msg += f"; {len(res.failed)} items failed"
-            elif partial or quarantine_rels is not None:
-                cats = sorted(effective, key=ACTION_CATEGORIES.index)
-                left = [c for c in PHASES[phase] if c not in effective and pr.plan.category_count(c)]
-                labels = [CATEGORY_LABELS[c] for c in cats if c != "quarantine_deleted" or quarantine_rels is None]
-                if quarantine_rels is not None and "quarantine_deleted" in cats:
-                    remaining = len(pr.plan.quarantines) - res.done["quarantined"]
-                    labels.append(f"quarantine batch of {len(plan.quarantines):,}; {remaining:,} still to review")
-                msg = "Partial sync (" + ", ".join(labels) + ")"
-                if left:
-                    msg += "; not approved yet: " + ", ".join(CATEGORY_LABELS[c] for c in left)
-                if res.failed:
-                    msg += f"; {len(res.failed)} items failed"
-                elif status == history.WARNINGS:
-                    msg += f"; {len(res.skipped) + len(pr.plan.skipped)} items skipped"
+            status, msg = _outcome_message(phase, partial, effective, quarantine_rels, plan, pr, res, space_report)
             return done(status, msg, pr, res, summary)
     except AlreadyRunning as e:
         return done(history.ABORTED, str(e), PreviewResult(pair=pair))

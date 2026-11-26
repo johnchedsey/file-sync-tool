@@ -31,7 +31,7 @@ def test_only_new_files(env):
     assert (d["copied"], d["updated"], d["moved"], d["quarantined"]) == (1, 0, 0, 0)
     assert "new.jpg" in env.dst_files() and "gone.jpg" in env.dst_files()
     assert env.read_dst("changed.jpg") == b"v1"
-    assert "Partial sync (new files)" in out.message and "not approved yet" in out.message
+    assert "Partial sync, only: new files" in out.message and "not approved yet" in out.message
     assert out.summary["only"] == ["new"]
     # the remaining changes are still offered next time
     pr = env.preview()

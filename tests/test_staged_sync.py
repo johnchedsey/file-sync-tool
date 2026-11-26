@@ -42,6 +42,23 @@ def test_write_phase_after_clear(env):
     assert out.status == history.OK, out.message
     assert out.result.done["copied"] == 1 and out.result.done["updated"] == 1
     assert env.preview().plan.is_empty
+    # the write step of an all-approved staged sync is not "partial"
+    assert out.message.startswith("Write step done: 1 new, 1 updated") and "Partial" not in out.message
+    assert "not approved" not in out.message
+
+
+def test_low_space_warning_says_why(env, monkeypatch):
+    """Below the free-space reserve: WARNINGS, with the reason in the message (not '0 items skipped')."""
+    _scenario(env)
+    env.cfg.settings.reserve_min_gb = 0
+    env.cfg.settings.reserve_percent = 10
+    _tight_disk(monkeypatch, env, lambda: 20_000)  # total ~1 GB, so 10% reserve isn't met
+    sig = env.preview().plan.signature()
+    env.run(phase="clear", expected_summary=sig)
+    out = env.run(phase="write", expected_summary=sig)
+    assert out.status == history.WARNINGS
+    assert "Low space" in out.message and "reserve" in out.message
+    assert "items skipped" not in out.message and "Partial" not in out.message
 
 
 def test_full_run_does_clear_steps_before_writing(env, monkeypatch):
