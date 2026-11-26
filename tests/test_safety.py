@@ -165,3 +165,21 @@ def test_no_module_outside_dest_and_appdata_calls_write_apis():
                 for m in pattern.finditer(text):
                     offenders.append(f"{fn}: {m.group(0)}")
     assert offenders == []
+
+
+def test_backup_without_write_permission_gives_clear_message(env, monkeypatch):
+    """A backup folder the account can't write to (ACL from another PC): clear abort, not 'Unexpected error'."""
+    from filesync import winfs
+
+    env.s("a.jpg")
+    target = os.path.join(env.dst, ".filesync-id.filesync-tmp")
+
+    def denied(self, rel, data):
+        raise PermissionError(13, "Permission denied", winfs.long_path(target))
+
+    monkeypatch.setattr(DestWriter, "write_bytes", denied)
+    out = env.run()
+    assert out.status == history.ABORTED
+    assert "write permission on the backup folder" in out.message and "icacls" in out.message
+    assert "?\\" not in out.message  # long-path prefix stripped for display
+    assert target in out.message

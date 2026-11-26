@@ -69,7 +69,7 @@ def detail_rows(plan: Plan, key: str) -> list[tuple[str, int, str]]:
 
 
 class PreviewDialog(QDialog):
-    #: pair, expected plan summary, allow mass removal, approved categories (None = everything),
+    #: PreviewResult, plan signature, allow mass removal, approved categories (None = everything),
     #: quarantine batch paths (None = all)
     run_requested = Signal(object, dict, bool, object, object)
 
@@ -106,7 +106,8 @@ class PreviewDialog(QDialog):
 
         hint = QLabel(
             "Click rows to approve those changes (click again to deselect; several rows can be selected). "
-            "With no rows selected, tick the box below to approve all changes."
+            "With no rows selected, tick the box below to approve all changes. "
+            "The sync runs in steps: 1. quarantine → 2. review & delete to free space → 3. write new files."
         )
         hint.setWordWrap(True)
         hint.setStyleSheet("color: gray")
@@ -375,7 +376,7 @@ class PreviewDialog(QDialog):
         only = sel or None
         batch = self._batch_rels() if "quarantine_deleted" in sel else None
         allow_mass = bool(pr.mass_delete) and self.reviewed.isChecked() and batch is None
-        self.run_requested.emit(pr.pair, pr.plan.summary(), allow_mass, only, batch)
+        self.run_requested.emit(pr, pr.plan.signature(), allow_mass, only, batch)
         self.accept()
 
     def _export(self) -> None:

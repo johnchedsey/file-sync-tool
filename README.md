@@ -19,7 +19,11 @@ python -m venv .venv
 ```
 
 1. **Folder pairs → Add…** Choose your main folder (e.g. `F:\Music`) and a backup folder (e.g. `K:\Backup\Music`).
-2. Click **Preview** and check the counts and the disk-space panel, then click **Run this sync now**.
+2. Click **Preview** and check the counts and the disk-space panel. Click rows to approve only some kinds of change, or tick the review box to approve everything, then click **Sync**. The sync runs in three steps:
+   1. **Quarantine:** files deleted from your source move to quarantine, and renamed or moved files are moved within the backup. No new data is written yet.
+   2. **Review and delete:** a window lists the files just quarantined and shows free space against what step 3 needs. Permanently delete the ones you're sure about to make room, or keep them for later.
+   3. **Write:** new and updated files are copied.
+   If there are more quarantined files than the per-run limit, they come in batches, and new files are written after the last batch.
 3. **Schedule & settings**: choose a daily or weekly time, click **Install / update schedule**, and tick **Start the FileSync tray icon when I sign in**.
 
 ## Command line
@@ -28,6 +32,8 @@ python -m venv .venv
 filesync pair add Music F:\Music K:\Backup\Music
 filesync preview Music --details          # or: filesync preview --all --csv C:\temp\plan.csv
 filesync run --all
+filesync run Music --phase clear          # step 1 only; review/delete quarantine, then:
+filesync run Music --phase write          # step 3
 filesync status
 filesync quarantine list Music
 filesync quarantine export Music --ids 12,13 --to C:\Recovered
@@ -42,7 +48,7 @@ A sync stops without changing anything if any of these happen:
 - The source folder is missing or empty (for example, the drive isn't connected).
 - A drive has changed. The source drive is checked by its volume serial number and the backup by its `.filesync-id` marker, so a reshuffle of drive letters is caught.
 - More files would be quarantined than your threshold allows. The default is the larger of 500 files or 5% of the backup. Review the preview and confirm to go ahead.
-- The backup drive doesn't have enough free space.
+- The backup drive doesn't have enough free space to write new files. The preview shows amber when deleting quarantined files at the review step would make enough room, and red when even that wouldn't be enough.
 - The source and backup folders overlap in any way.
 
 The app's settings, history and logs are stored in `%APPDATA%\FileSync`.

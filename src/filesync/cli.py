@@ -152,10 +152,11 @@ def cmd_run(args, cfg, conn) -> int:
                 continue
             batches = quarantine_batches(pr.plan.quarantines, pr.quarantine_limit)
             batch = {q.old.rel for q in batches[0]} if batches else set()
-            expected = pr.plan.summary()
+            expected = pr.plan.signature()
             print(f"{p.name}: quarantine batch 1 of {max(len(batches), 1)} ({len(batch):,} of {len(pr.plan.quarantines):,} files)")
         out = engine.run(p, cfg, conn, trigger=args.trigger, allow_mass_delete=args.confirm_mass_delete,
-                         only=only, quarantine_rels=batch, expected_summary=expected, progress=progress)
+                         only=only, quarantine_rels=batch, expected_summary=expected, phase=args.phase,
+                         progress=progress)
         print(f"{p.name}: {out.status.upper()} - {out.message}")
         if out.result:
             d = out.result.done
@@ -265,6 +266,9 @@ def build_parser() -> argparse.ArgumentParser:
     rn.add_argument("--confirm-mass-delete", action="store_true", help="allow a run that quarantines more than the threshold")
     rn.add_argument("--only", help="comma-separated change categories to apply, e.g. new,moved "
                                     "(new, updated, moved, quarantine_deleted, attributes, folders_create, folders_remove)")
+    rn.add_argument("--phase", default="all", choices=["all", "clear", "write"],
+                    help="clear = stage 1 only (quarantine, moves, folder removal); write = stage 2 only "
+                         "(updates, new files). Review/delete quarantine in between to free space.")
     rn.add_argument("--batch", action="store_true",
                     help="quarantine only the next batch of deleted files (within the per-run limit); "
                          "check it with `preview --details` first")

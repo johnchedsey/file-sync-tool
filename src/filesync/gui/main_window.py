@@ -9,10 +9,16 @@ from PySide6.QtWidgets import (
     QTabWidget, QVBoxLayout, QWidget,
 )
 
+import shutil
+from dataclasses import dataclass
+
 from .. import config as config_mod
-from .. import db, engine, history
+from .. import db, engine, history, space
 from ..dest import DestWriter
+from ..planner import ACTION_CATEGORIES, CLEAR_CATEGORIES, WRITE_CATEGORIES
 from ..quarantine import QuarantineStore
+from .review_dialog import CONTINUE as REVIEW_CONTINUE
+from .review_dialog import ReviewDialog
 from .common import STATUS_COLORS, dot_icon, fmt_bytes, item, text_color
 from .history_view import HistoryView
 from .pair_dialog import PairDialog
@@ -22,6 +28,20 @@ from .settings_view import SettingsView
 from .worker import Job
 
 COLS = ["Name", "Source", "Backup", "Last sync", "Status", "Quarantine"]
+
+
+@dataclass
+class SyncSession:
+    """What the user approved in the preview, carried across the staged sync."""
+    name: str
+    signature: dict
+    allow: bool
+    only: list[str] | None
+    batch: set[str] | None
+    write_cats: list[str]
+    has_write: bool
+    write_need: int
+    remaining_batches: int
 
 
 class MainWindow(QMainWindow):
@@ -221,14 +241,69 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "FileSync", "No enabled folder pairs.")
             return
         dlg = PreviewDialog(results, config_mod.load().source_roots(), self, preselect=preselect)
-
-        def on_run(pair, summary, allow, only, batch):
-            # after a quarantine batch, preview again so the next batch can be reviewed
-            follow_up = (pair.name, only) if batch is not None else None
-            self._run([pair.name], summary, allow, only=only, quarantine_rels=batch, follow_up=follow_up)
-
-        dlg.run_requested.connect(on_run)
+        dlg.run_requested.connect(self._begin_sync)
         dlg.exec()
+
+    # ------------------------------------------------------------ staged sync
+    # Preview → stage 1 (quarantine, moves, folder removal) → review & delete → stage 2 (write).
+    def _begin_sync(self, pr, signature, allow, only, batch) -> None:
+        cats = set(only) if only else set(ACTION_CATEGORIES)
+        clear_plan = pr.plan.restricted(cats & set(CLEAR_CATEGORIES), batch)
+        write_plan = pr.plan.restricted(cats & set(WRITE_CATEGORIES))
+        need = space.need_for(write_plan, pr.pair.backup)
+        remaining_batches = 0
+        if batch is not None and "quarantine_deleted" in cats:
+            left = len(pr.plan.quarantines) - len(batch)
+            remaining_batches = -(-left // max(pr.quarantine_limit, 1)) if left > 0 else 0
+        s = SyncSession(
+            name=pr.pair.name, signature=signature, allow=allow, only=only, batch=batch,
+            write_cats=sorted(cats & set(WRITE_CATEGORIES), key=ACTION_CATEGORIES.index),
+            # new files are written after the last quarantine batch
+            has_write=not write_plan.is_empty and remaining_batches == 0,
+            write_need=need.needed + need.largest, remaining_batches=remaining_batches,
+        )
+        if not clear_plan.is_empty:
+            clear_only = sorted(cats & set(CLEAR_CATEGORIES), key=ACTION_CATEGORIES.index)
+            self._run([s.name], signature, allow, only=clear_only, quarantine_rels=batch, phase="clear",
+                      on_done=lambda outs: self._after_clear(s, outs), text="Step 1 of 3: quarantining…")
+        else:
+            self._after_clear(s, None)
+
+    def _after_clear(self, s: SyncSession, outs) -> None:
+        run_ids: list[int] | None = None
+        quarantined = 0
+        msg = "Nothing needed quarantining"
+        if outs is not None:
+            self._run_done(outs)
+            o = outs[0] if outs else None
+            if o is None or o.status not in (history.OK, history.WARNINGS):
+                return  # stopped: _run_done already explained why
+            run_ids = [o.run_id]
+            quarantined = o.result.done["quarantined"] if o.result else 0
+            msg = o.message
+        cfg = config_mod.load()
+        pair = cfg.get(s.name)
+        try:
+            free = shutil.disk_usage(pair.backup).free
+        except OSError:
+            free = 0
+        short_on_space = s.has_write and free < s.write_need
+        if quarantined or short_on_space:
+            if s.remaining_batches:
+                msg += f". {s.remaining_batches} more quarantine batch(es) to review; new files are written after the last one"
+            dlg = ReviewDialog(pair, run_ids if quarantined else None, s.write_need, msg, s.has_write, self)
+            if dlg.exec() != REVIEW_CONTINUE:
+                self.refresh()
+                if s.remaining_batches:
+                    self._preview([pair], preselect=s.only)  # next batch
+                else:
+                    self.status.setText(f"{s.name}: stopped after review. Preview again to continue.")
+                return
+        if s.has_write:
+            self._run([s.name], s.signature, False, only=s.write_cats, phase="write",
+                      on_done=self._run_done, text="Step 3 of 3: writing new and updated files…")
+        elif s.remaining_batches:
+            self._preview([pair], preselect=s.only)
 
     def sync_selected(self) -> None:
         p = self._selected_pair()
@@ -239,7 +314,9 @@ class MainWindow(QMainWindow):
         self._run(None)
 
     def _run(self, names, expected_summary=None, allow_mass=False, trigger: str = "gui", only=None,
-             quarantine_rels=None, follow_up=None) -> None:
+             quarantine_rels=None, phase: str = "all", on_done=None, text: str = "Syncing…") -> None:
+        """Run engine.run on a worker thread. "Sync now" and "Sync all" use phase "all":
+        both stages back to back with no review pause, like a scheduled run."""
         cfg = config_mod.load()
         targets = [p.name for p in cfg.pairs if p.enabled] if names is None else names
         only_set = set(only) if only else None
@@ -250,21 +327,11 @@ class MainWindow(QMainWindow):
                 if job.cancel.is_set():
                     break
                 outs.append(engine.run(cfg.get(n), cfg, conn, trigger=trigger, allow_mass_delete=allow_mass,
-                                       expected_summary=expected_summary, only=only_set,
+                                       expected_summary=expected_summary, only=only_set, phase=phase,
                                        quarantine_rels=quarantine_rels, progress=job.report, cancel=job.cancel))
             return outs
 
-        def done(outs) -> None:
-            self._run_done(outs)
-            ok = outs and all(o.status in (history.OK, history.WARNINGS) for o in outs)
-            if follow_up and ok:
-                name, prev_only = follow_up
-                remaining = outs[0].result is not None and (outs[0].preview.plan is not None) and (
-                    len(outs[0].preview.plan.quarantines) > outs[0].result.done["quarantined"])
-                if remaining:
-                    self._preview([cfg.get(name)], preselect=prev_only)
-
-        self._start(fn, done, "Syncing…")
+        self._start(fn, on_done or self._run_done, text)
 
     def _run_done(self, outs) -> None:
         lines = [f"{o.preview.pair.name}: {o.status} — {o.message}" for o in outs]

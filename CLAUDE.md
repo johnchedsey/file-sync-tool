@@ -47,9 +47,20 @@ Batches are interactive only. In the GUI, the preview runs again after each batc
 
 ## Run order inside `executor.execute`
 
-Remove stale `.filesync-tmp` files → quarantine files deleted from the source → moves → updates → remove folders → create folders → copy new files → attribute updates.
+Remove stale `.filesync-tmp` files → **stage 1, "clear"**: quarantine files deleted from the source → moves → remove folders → **stage 2, "write"**: updates → create folders → copy new files → attribute updates.
 
-For an update, the new copy is **staged first**. The old version is quarantined only after the source has been read successfully, so a locked source file never costs you the backup copy.
+Stage 1 writes no new data, so all of it finishes before anything is copied. For an update, the new copy is **staged first**. The old version is quarantined only after the source has been read successfully, so a locked source file never costs you the backup copy. That's why updates belong to stage 2.
+
+## Staged sync (GUI)
+
+Preview → **Sync** → `engine.run(phase="clear")` → `ReviewDialog` (the files just quarantined, a live free-space check, delete some or all) → `engine.run(phase="write")`.
+- `planner.CLEAR_CATEGORIES` and `WRITE_CATEGORIES` define the two stages. The flow lives in `MainWindow._begin_sync` and `_after_clear`.
+- The review window appears when stage 1 quarantined something, or when stage 2 doesn't fit in the current free space.
+- **Continue** stays disabled until the stage-2 write fits. **Stop here** ends the session; nothing is written.
+- With quarantine batches, stage 2 is deferred until after the last batch. After each batch's review, the preview reopens for the next batch.
+- The space check distinguishes **amber** (fits once reviewed quarantine is deleted: `SpaceReport.fits_after_review`) from **red** (doesn't fit even then). Any run that writes data requires `fits_now`. Space is never assumed to be freed during a run.
+- `expected_summary` is `Plan.signature()`. Only the **file** categories in the current stage are compared, because folder counts legitimately shift between stages.
+- "Sync now", "Sync all", scheduled and CLI runs use `phase="all"`: both stages back to back, no pause, nothing deleted. On the CLI, `run --phase clear|write` lets you review in between by hand.
 
 ## Sync semantics
 

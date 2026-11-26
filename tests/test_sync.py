@@ -196,7 +196,7 @@ def test_run_refuses_if_files_changed_since_preview(env):
     env.s("a.jpg")
     pr = env.preview()
     env.s("b.jpg")
-    out = env.run(expected_summary=pr.plan.summary())
+    out = env.run(expected_summary=pr.plan.signature())
     assert out.status == history.ABORTED
     assert env.dst_files() == set()
 

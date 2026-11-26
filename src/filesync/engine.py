@@ -15,7 +15,7 @@ from .config import AppConfig, FolderPair
 from .dest import DestWriter
 from .executor import Progress, RunResult, execute
 from .lock import AlreadyRunning, PairLock
-from .planner import ACTION_CATEGORIES, Plan, build_plan
+from .planner import ACTION_CATEGORIES, PHASES, Plan, build_plan
 
 CATEGORY_LABELS = {
     "new": "new files",
@@ -128,8 +128,14 @@ def preview(pair: FolderPair, cfg: AppConfig, conn: sqlite3.Connection, *, check
     pr.quarantine_held = QuarantineStore(conn, pair.id, writer).held_totals()
     pr.space_need = space.need_for(pr.plan, pair.backup)
     if check_space:
-        pr.space = space.check([pr.space_need], cfg.settings, pr.quarantine_held[1])
+        pr.space = space.check([pr.space_need], cfg.settings, pr.quarantine_held[1], _reclaimable(pr))
     return pr
+
+
+def _reclaimable(pr: PreviewResult) -> int:
+    """Space that deleting quarantined files at the review step could free: already held + about to be quarantined."""
+    to_quarantine = sum(q.old.size for q in pr.plan.quarantines) if pr.plan else 0
+    return pr.quarantine_held[1] + to_quarantine
 
 
 def preview_all(cfg: AppConfig, conn: sqlite3.Connection) -> list[PreviewResult]:
@@ -143,7 +149,8 @@ def preview_all(cfg: AppConfig, conn: sqlite3.Connection) -> list[PreviewResult]
         groups[vol.serial if vol else os.path.splitdrive(os.path.abspath(r.pair.backup))[0].lower()].append(r)
     for members in groups.values():
         report = space.check(
-            [m.space_need for m in members if m.space_need], cfg.settings, sum(m.quarantine_held[1] for m in members)
+            [m.space_need for m in members if m.space_need], cfg.settings, sum(m.quarantine_held[1] for m in members),
+            sum(_reclaimable(m) for m in members),
         )
         if len(members) > 1:
             report.messages.insert(0, f"{len(members)} folder pairs back up to this drive; their space needs are added together.")
@@ -162,6 +169,7 @@ def run(
     expected_summary: dict | None = None,
     only: set[str] | None = None,
     quarantine_rels: set[str] | None = None,
+    phase: str = "all",
     progress: Progress | None = None,
     cancel: threading.Event | None = None,
 ) -> RunOutcome:
@@ -170,12 +178,23 @@ def run(
     ``only`` limits the run to some change categories (see planner.ACTION_CATEGORIES).
     ``quarantine_rels`` limits quarantining deleted files to one batch of paths. A batch
     within the per-run limit needs no extra confirmation.
+    ``phase``:
+    - "clear" runs stage 1 only (quarantine, moves, folder removal; no new data written)
+    - "write" runs stage 2 only (updates, new folders, new files, attributes)
+    - "all" runs both, back to back
+    The GUI runs "clear", lets the user review and delete quarantined files, then runs "write".
+    ``expected_summary`` is a ``Plan.signature()`` from the preview. Only the categories
+    this run would apply are compared.
     """
+    if phase not in PHASES:
+        raise ValueError(f"unknown phase {phase!r}")
     run_id, log = history.start(conn, pair.id, pair.name, "run", trigger)
-    log.info("sync %s: %s -> %s (trigger=%s)", pair.name, pair.source, pair.backup, trigger)
+    log.info("sync %s: %s -> %s (trigger=%s, phase=%s)", pair.name, pair.source, pair.backup, trigger, phase)
     if only is not None:
         only = set(only)
         log.info("partial sync, approved categories: %s", ", ".join(sorted(only)) or "(none)")
+    # categories this run may apply
+    effective = set(PHASES[phase]) & (only if only is not None else set(ACTION_CATEGORIES))
 
     def done(status: str, msg: str, pr: PreviewResult, res: RunResult | None = None, summary: dict | None = None) -> RunOutcome:
         summary = summary or {}
@@ -197,25 +216,33 @@ def run(
                 log.error("aborted: %s", pr.error.message)
                 return done(history.ABORTED, pr.error.message, pr)
             assert pr.plan is not None and pr.space is not None
-            summary = {"plan": pr.plan.summary(), "space": pr.space.level}
+            summary = {"plan": pr.plan.summary(), "space": pr.space.level, "phase": phase}
             if only is not None:
                 summary["only"] = sorted(only)
-            if expected_summary is not None and expected_summary != pr.plan.summary():
-                msg = "Files changed since the preview. Preview again before running."
-                return done(history.ABORTED, msg, pr, summary=summary)
-            plan = pr.plan.restricted(only, quarantine_rels)
+            if expected_summary is not None:
+                # File categories only. Folder counts follow from file changes and legitimately
+                # shift between stages (a move in stage 1 can create a folder stage 2 planned).
+                cats = [c for c in ACTION_CATEGORIES if c in effective and not c.startswith("folders_")]
+                if {c: expected_summary.get(c) for c in cats} != pr.plan.signature(cats):
+                    msg = "Files changed since the preview. Preview again before running."
+                    return done(history.ABORTED, msg, pr, summary=summary)
+            partial = effective != set(ACTION_CATEGORIES)
+            plan = pr.plan.restricted(effective if partial else None, quarantine_rels)
             if quarantine_rels is not None:
                 summary["quarantine_batch"] = len(plan.quarantines)
                 log.info("quarantine batch: %d of %d files", len(plan.quarantines), len(pr.plan.quarantines))
-            space_report = pr.space
-            if only is not None or quarantine_rels is not None:
-                space_report = space.check([space.need_for(plan, pair.backup)], cfg.settings, pr.quarantine_held[1])
             too_many = safety.check_mass_delete(pr.plan, cfg.settings, len(plan.quarantines))
             if too_many and not allow_mass_delete:
                 log.warning("needs review: %s", too_many)
                 return done(history.NEEDS_REVIEW, too_many, pr, summary=summary)
-            if space_report.blocking:
-                msg = " ".join(space_report.messages[:2])
+            # Space: only data writes need room. Stage 1 alone needs none. Otherwise the
+            # space must be free *now*: nothing gets deleted from quarantine during the run.
+            space_report = pr.space
+            if partial or quarantine_rels is not None:
+                reclaim = pr.quarantine_held[1] + sum(q.old.size for q in plan.quarantines)
+                space_report = space.check([space.need_for(plan, pair.backup)], cfg.settings, pr.quarantine_held[1], reclaim)
+            if plan.write_bytes() and (space_report.blocking or not space_report.fits_now):
+                msg = " ".join(space_report.messages[:1]) or "Not enough free space on the backup drive."
                 log.error("aborted: %s", msg)
                 return done(history.ABORTED, msg, pr, summary=summary)
             reader, writer = _open(pair, cfg)
@@ -236,13 +263,19 @@ def run(
                 return done(history.ABORTED, "Cancelled by user.", pr, res, summary)
             if res.failed:
                 status, msg = history.ERRORS, f"{len(res.failed)} items failed"
-            elif res.skipped or pr.plan.skipped or space_report.level != space.GREEN:
+            elif res.skipped or pr.plan.skipped or (plan.write_bytes() and space_report.level != space.GREEN):
                 status, msg = history.WARNINGS, f"{len(res.skipped) + len(pr.plan.skipped)} items skipped"
             else:
                 status, msg = history.OK, "Backup is up to date"
-            if only is not None or quarantine_rels is not None:
-                cats = sorted(only if only is not None else ACTION_CATEGORIES, key=ACTION_CATEGORIES.index)
-                left = [c for c in ACTION_CATEGORIES if c not in cats and pr.plan.category_count(c)]
+            if phase == "clear":
+                d = res.done
+                msg = (f"Quarantine step done: {d['quarantined']:,} quarantined, {d['moved']:,} moved, "
+                       f"{d['folders_removed']:,} folders removed")
+                if res.failed:
+                    msg += f"; {len(res.failed)} items failed"
+            elif partial or quarantine_rels is not None:
+                cats = sorted(effective, key=ACTION_CATEGORIES.index)
+                left = [c for c in PHASES[phase] if c not in effective and pr.plan.category_count(c)]
                 labels = [CATEGORY_LABELS[c] for c in cats if c != "quarantine_deleted" or quarantine_rels is None]
                 if quarantine_rels is not None and "quarantine_deleted" in cats:
                     remaining = len(pr.plan.quarantines) - res.done["quarantined"]
@@ -257,6 +290,15 @@ def run(
             return done(status, msg, pr, res, summary)
     except AlreadyRunning as e:
         return done(history.ABORTED, str(e), PreviewResult(pair=pair))
+    except PermissionError as e:
+        # Raised outside the per-file handling, e.g. writing the backup marker on the first run.
+        # FileSync never writes to a source, so this is the backup (or app-data) folder.
+        log.exception("permission denied")
+        where = winfs.plain_path(str(e.filename)) if e.filename else pair.backup
+        msg = (f"Windows refused FileSync write access to {where}. Your account probably doesn't have write "
+               f"permission on the backup folder (common on drives set up on another PC or Windows install). "
+               f"Check with: icacls \"{pair.backup}\"")
+        return done(history.ABORTED, msg, PreviewResult(pair=pair))
     except Exception as e:  # noqa: BLE001
         log.exception("unexpected error")
         return done(history.ERRORS, f"Unexpected error: {e}", PreviewResult(pair=pair))

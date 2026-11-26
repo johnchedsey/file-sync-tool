@@ -37,10 +37,20 @@ class SpaceReport:
     reserve: int
     quarantine_bytes: int
     messages: list[str] = field(default_factory=list)
+    reclaimable: int = 0  # bytes that permanently deleting quarantined files could free
 
     @property
     def blocking(self) -> bool:
+        """Can't go ahead even after reviewing quarantine (or a file-system limit is hit)."""
         return self.level == RED
+
+    @property
+    def fits_now(self) -> bool:
+        return self.peak <= self.free
+
+    @property
+    def fits_after_review(self) -> bool:
+        return self.peak <= self.free + self.reclaimable
 
 
 def need_for(plan: Plan, dst_root: str) -> SpaceNeed:
@@ -68,8 +78,16 @@ def fmt_bytes(n: float) -> str:
     return f"{n:.1f} TB"
 
 
-def check(needs: list[SpaceNeed], settings: Settings, quarantine_bytes: int = 0) -> SpaceReport:
-    """Check one or more pairs' needs against the destination drive they share."""
+def check(needs: list[SpaceNeed], settings: Settings, quarantine_bytes: int = 0, reclaimable: int | None = None) -> SpaceReport:
+    """Check one or more pairs' needs against the destination drive they share.
+
+    ``reclaimable`` is the space that permanently deleting quarantined files would
+    free: what's already in quarantine plus what this sync will quarantine. If the
+    sync only fits after that, the level is AMBER, not RED. The GUI's review step
+    can free the space, and the write stage re-checks before copying anything.
+    """
+    if reclaimable is None:
+        reclaimable = quarantine_bytes
     assert needs, "need at least one SpaceNeed"
     root = needs[0].dst_root
     vol = winfs.volume_info(root)
@@ -81,11 +99,18 @@ def check(needs: list[SpaceNeed], settings: Settings, quarantine_bytes: int = 0)
     reserve = int(max(usage.total * settings.reserve_percent / 100, settings.reserve_min_gb * GB))
     msgs: list[str] = []
     level = GREEN
-    if peak > usage.free:
+    if peak > usage.free and peak <= usage.free + reclaimable:
+        level = AMBER
+        msgs.append(
+            f"Not enough free space yet: the sync needs {fmt_bytes(peak)} but only {fmt_bytes(usage.free)} is free. "
+            f"Permanently deleting at least {fmt_bytes(peak - usage.free)} of quarantined files at the review step "
+            "will make room before new files are written."
+        )
+    elif peak > usage.free:
         level = RED
         msgs.append(
             f"Not enough space: the sync needs {fmt_bytes(peak)} (including temporary space) but only "
-            f"{fmt_bytes(usage.free)} is free. Short by {fmt_bytes(peak - usage.free)}."
+            f"{fmt_bytes(usage.free)} is free. Short by {fmt_bytes(peak - usage.free)}, even after clearing quarantine."
         )
     elif free_after < reserve:
         level = AMBER
@@ -108,7 +133,7 @@ def check(needs: list[SpaceNeed], settings: Settings, quarantine_bytes: int = 0)
         msgs.append(f"Quarantine currently holds {fmt_bytes(quarantine_bytes)} on this drive; reviewing it could free that space.")
     return SpaceReport(
         level, vol.mount_point if vol else root, fs_name, usage.total, usage.free, needed, peak, free_after,
-        reserve, quarantine_bytes, msgs,
+        reserve, quarantine_bytes, msgs, reclaimable,
     )
 
 

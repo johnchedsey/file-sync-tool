@@ -130,3 +130,76 @@ def test_preview_quarantine_batches(qapp, env):
     _pair, _summary, allow, only, batch = emitted[0]
     assert only == ["quarantine_deleted"] and allow is False
     assert batch == {q.old.rel for q in dlg.batches[1]}
+
+
+def _wait_idle(qapp, w, timeout=20):
+    import time
+
+    end = time.time() + timeout
+    while time.time() < end:
+        qapp.processEvents()
+        if w.job is None:
+            qapp.processEvents()
+            if w.job is None:
+                return
+        time.sleep(0.02)
+    raise AssertionError("job did not finish")
+
+
+def test_staged_sync_flow_review_then_write(qapp, env, monkeypatch):
+    from filesync.gui import main_window as mw
+    from filesync.gui.main_window import MainWindow
+    from filesync.gui.review_dialog import CONTINUE
+
+    env.s("keep.jpg", b"K")
+    env.s("gone.bin", b"G" * 500)
+    env.run()
+    os.remove(os.path.join(env.src, "gone.bin"))
+    env.s("new.bin", b"N" * 300)
+
+    reviews = []
+
+    def fake_exec(self):
+        reviews.append({
+            "rows": self.view.table.rowCount(),
+            "new_written_yet": "new.bin" in env.dst_files(),
+            "continue_enabled": self.continue_btn.isEnabled(),
+        })
+        return CONTINUE
+
+    monkeypatch.setattr(mw.ReviewDialog, "exec", fake_exec)
+    w = MainWindow()
+    with env.source_unchanged():
+        pr = engine.preview(env.pair, env.cfg, env.conn)
+        w._begin_sync(pr, pr.plan.signature(), False, None, None)
+        _wait_idle(qapp, w)  # stage 1, then review (auto-continue), then stage 2
+        _wait_idle(qapp, w)
+
+    assert reviews == [{"rows": 1, "new_written_yet": False, "continue_enabled": True}]
+    assert "new.bin" in env.dst_files() and "gone.bin" not in env.dst_files()
+    runs = [r["status"] + ":" + (r["summary"] or "") for r in env.conn.execute("SELECT status, summary FROM runs ORDER BY id")]
+    assert '"phase": "clear"' in runs[1] and '"phase": "write"' in runs[2]
+    w.keep_in_tray = False
+    w.close()
+
+
+def test_review_stop_skips_write(qapp, env, monkeypatch):
+    from filesync.gui import main_window as mw
+    from filesync.gui.main_window import MainWindow
+    from filesync.gui.review_dialog import STOP
+
+    env.s("keep.jpg", b"K")
+    env.s("gone.bin", b"G" * 500)
+    env.run()
+    os.remove(os.path.join(env.src, "gone.bin"))
+    env.s("new.bin", b"N" * 300)
+    monkeypatch.setattr(mw.ReviewDialog, "exec", lambda self: STOP)
+    w = MainWindow()
+    with env.source_unchanged():
+        pr = engine.preview(env.pair, env.cfg, env.conn)
+        w._begin_sync(pr, pr.plan.signature(), False, None, None)
+        _wait_idle(qapp, w)
+    assert "gone.bin" not in env.dst_files() and "new.bin" not in env.dst_files()
+    assert "stopped after review" in w.status.text()
+    w.keep_in_tray = False
+    w.close()

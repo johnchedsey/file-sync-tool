@@ -48,6 +48,8 @@ def execute(
     progress: Progress | None = None,
     cancel: threading.Event | None = None,
 ) -> RunResult:
+    # Stage 1 (clear: quarantine, moves, folder removal) always completes before stage 2
+    # (write: updates, new folders, new files, attributes), so space is freed before data is written.
     res = RunResult()
     total = len(plan.quarantines) + len(plan.moves) + len(plan.updates) + len(plan.rmdirs) + len(plan.mkdirs) + len(plan.copies) + len(plan.attrs)
     step = 0
@@ -96,7 +98,20 @@ def execute(
             res.failed.append((m.entry.rel, str(e)))
             log.error("move failed %s -> %s: %s", m.old.rel, m.entry.rel, e)
 
-    # 3. updates: stage the new copy FIRST, then quarantine the old version, then commit.
+    # 3. remove folders that no longer exist in the source (deepest first, only if empty)
+    for rel in plan.rmdirs:
+        if not tick(f"Remove folder {rel}"):
+            return res
+        if writer.rmdir(rel):
+            res.done["folders_removed"] += 1
+            log.info("RMDIR %s", rel)
+        else:
+            res.kept_dirs.append(rel)
+            log.info("kept folder %s (not empty, e.g. excluded files)", rel)
+
+    # ---- stage 2 ("write") starts here: everything below writes data ----
+
+    # 4. updates: stage the new copy FIRST, then quarantine the old version, then commit.
     for u in plan.updates:
         if not tick(f"Update {u.entry.rel}"):
             return res
@@ -117,17 +132,6 @@ def execute(
             writer.discard(staged)
             res.failed.append((u.entry.rel, str(e)))
             log.error("update failed %s: %s", u.entry.rel, e)
-
-    # 4. remove folders that no longer exist in the source (deepest first, only if empty)
-    for rel in plan.rmdirs:
-        if not tick(f"Remove folder {rel}"):
-            return res
-        if writer.rmdir(rel):
-            res.done["folders_removed"] += 1
-            log.info("RMDIR %s", rel)
-        else:
-            res.kept_dirs.append(rel)
-            log.info("kept folder %s (not empty, e.g. excluded files)", rel)
 
     # 5. create folders
     for rel in plan.mkdirs:

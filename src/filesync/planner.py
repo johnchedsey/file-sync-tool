@@ -23,6 +23,13 @@ Q_REPLACED = "replaced by newer version"
 #: Change categories a user can approve on their own (preview window, `filesync run --only`).
 ACTION_CATEGORIES = ("new", "updated", "moved", "quarantine_deleted", "attributes", "folders_create", "folders_remove")
 
+#: Stage 1 ("clear"): changes that write no new data and can free space once quarantine is reviewed.
+CLEAR_CATEGORIES = ("quarantine_deleted", "moved", "folders_remove")
+#: Stage 2 ("write"): changes that write data. Updates stay here, because the new version
+#: is copied first and the old version is only quarantined after that succeeds.
+WRITE_CATEGORIES = ("updated", "folders_create", "new", "attributes")
+PHASES = {"all": ACTION_CATEGORIES, "clear": CLEAR_CATEGORIES, "write": WRITE_CATEGORIES}
+
 
 @dataclass(frozen=True)
 class Copy:
@@ -100,6 +107,21 @@ class Plan:
             mkdirs=list(self.mkdirs) if "folders_create" in categories else [],
             rmdirs=list(self.rmdirs) if "folders_remove" in categories else [],
         )
+
+    def signature(self, categories=None) -> dict[str, list[int]]:
+        """[count, bytes] for each change category. Used to check that nothing changed since the preview."""
+        sizes = {
+            "new": sum(c.entry.size for c in self.copies),
+            "updated": sum(u.entry.size for u in self.updates),
+            "moved": sum(m.entry.size for m in self.moves),
+            "quarantine_deleted": sum(q.old.size for q in self.quarantines),
+            "attributes": 0, "folders_create": 0, "folders_remove": 0,
+        }
+        return {c: [self.category_count(c), sizes[c]] for c in (categories or ACTION_CATEGORIES)}
+
+    def write_bytes(self) -> int:
+        """Bytes stage 2 writes: new files plus the new versions of updated files."""
+        return sum(c.entry.size for c in self.copies) + sum(u.entry.size for u in self.updates)
 
     def category_count(self, category: str) -> int:
         return {

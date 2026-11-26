@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import os
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (
-    QComboBox, QFileDialog, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox, QPushButton,
+    QCheckBox, QComboBox, QFileDialog, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox, QPushButton,
     QSplitter, QTableWidget, QVBoxLayout, QWidget,
 )
 
@@ -24,17 +24,28 @@ COLS = ["Original path", "Reason", "Size", "Quarantined", "Run", "Still in sourc
 
 
 class QuarantineView(QWidget):
-    def __init__(self, parent=None):
+    changed = Signal()  # emitted after files are permanently deleted
+
+    def __init__(self, parent=None, pair_id: str | None = None, run_ids: list[int] | None = None):
+        """``pair_id`` fixes the folder pair. ``run_ids`` shows only those runs' files
+        (the sync review step); the "Show all held files" box lifts the run filter."""
         super().__init__(parent)
         self.cfg = config_mod.load()
         self.items: list[QItem] = []
+        self.fixed_pair = pair_id
+        self.run_ids = run_ids
 
         lay = QVBoxLayout(self)
         top = QHBoxLayout()
         top.addWidget(QLabel("Folder pair:"))
         self.pair_box = QComboBox()
         self.pair_box.currentIndexChanged.connect(self.refresh)
+        self.pair_box.setEnabled(pair_id is None)
         top.addWidget(self.pair_box, 1)
+        self.all_held = QCheckBox("Show all held files")
+        self.all_held.setVisible(run_ids is not None)
+        self.all_held.toggled.connect(self.refresh)
+        top.addWidget(self.all_held)
         top.addWidget(QLabel("Reason:"))
         self.reason_box = QComboBox()
         self.reason_box.addItems(["All", Q_DELETED, Q_REPLACED])
@@ -106,7 +117,7 @@ class QuarantineView(QWidget):
         self.pair_box.clear()
         for p in self.cfg.pairs:
             self.pair_box.addItem(p.name, p.id)
-        idx = self.pair_box.findText(current)
+        idx = self.pair_box.findData(self.fixed_pair) if self.fixed_pair else self.pair_box.findText(current)
         self.pair_box.setCurrentIndex(max(idx, 0))
         self.pair_box.blockSignals(False)
         self.refresh()
@@ -128,6 +139,9 @@ class QuarantineView(QWidget):
             self.items = st.items() if st else []
         finally:
             conn.close()
+        if self.run_ids is not None and not self.all_held.isChecked():
+            wanted = set(self.run_ids)
+            self.items = [i for i in self.items if i.run_id in wanted]
         p = self._pair()
         reader = SourceReader(p.source) if p else None
         src_ok = bool(reader and reader.exists())
@@ -237,3 +251,4 @@ class QuarantineView(QWidget):
             conn.close()
         QMessageBox.information(self, "Deleted", f"Deleted {n:,} files ({fmt_bytes(b)}).")
         self.refresh()
+        self.changed.emit()

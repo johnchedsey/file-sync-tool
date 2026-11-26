@@ -52,7 +52,7 @@ def test_batch_within_limit_runs_without_confirmation(env):
             break
         batch = planner.quarantine_batches(pr.plan.quarantines, pr.quarantine_limit)[0]
         out = env.run(only={"quarantine_deleted"}, quarantine_rels={x.old.rel for x in batch},
-                      expected_summary=pr.plan.summary())
+                      expected_summary=pr.plan.signature())
         assert out.status == history.OK, out.message
         assert out.result.done["quarantined"] == len(batch) <= 10
         seen += len(batch)
