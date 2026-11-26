@@ -18,7 +18,8 @@ CREATE TABLE IF NOT EXISTS runs (
     status TEXT NOT NULL,            -- running | ok | warnings | errors | aborted | needs_review
     message TEXT,
     summary TEXT,                    -- JSON
-    log_path TEXT
+    log_path TEXT,
+    app_version TEXT                 -- FileSync version that ran it (schema v2+)
 );
 CREATE TABLE IF NOT EXISTS quarantine (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -38,9 +39,43 @@ CREATE INDEX IF NOT EXISTS ix_runs_pair ON runs(pair_id, id);
 """
 
 
+#: Database schema version, stored in SQLite's PRAGMA user_version.
+#: To change the schema: update SCHEMA for new databases, add a step to MIGRATIONS
+#: that upgrades existing ones, and bump SCHEMA_VERSION.
+SCHEMA_VERSION = 2
+
+
+def _add_column_if_missing(conn: sqlite3.Connection, table: str, column: str, decl: str) -> None:
+    cols = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+    if column not in cols:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {decl}")
+
+
+#: MIGRATIONS[n] upgrades a database from schema version n to n + 1.
+MIGRATIONS = {
+    1: lambda c: _add_column_if_missing(c, "runs", "app_version", "TEXT"),
+}
+
+
 def connect() -> sqlite3.Connection:
     conn = sqlite3.connect(appdata.path("filesync.db"), timeout=30)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.executescript(SCHEMA)
+    migrate(conn)
     return conn
+
+
+def migrate(conn: sqlite3.Connection) -> None:
+    """Bring an existing database up to SCHEMA_VERSION. Databases made before versioning count as v1."""
+    current = conn.execute("PRAGMA user_version").fetchone()[0] or 1
+    if current > SCHEMA_VERSION:
+        raise RuntimeError(
+            f"The FileSync database was created by a newer version (schema {current}, this app supports "
+            f"{SCHEMA_VERSION}). Update FileSync before using it."
+        )
+    while current < SCHEMA_VERSION:
+        MIGRATIONS[current](conn)
+        current += 1
+        conn.execute(f"PRAGMA user_version = {current}")
+    conn.commit()

@@ -8,7 +8,7 @@ import logging
 import sqlite3
 from dataclasses import dataclass
 
-from . import appdata
+from . import __version__, appdata
 
 OK = "ok"
 WARNINGS = "warnings"
@@ -35,6 +35,7 @@ class RunRecord:
     message: str | None
     summary: dict | None
     log_path: str | None
+    app_version: str | None = None
 
     @classmethod
     def from_row(cls, r: sqlite3.Row) -> RunRecord:
@@ -45,8 +46,8 @@ class RunRecord:
 
 def start(conn: sqlite3.Connection, pair_id: str, pair_name: str, kind: str, trigger: str) -> tuple[int, logging.Logger]:
     cur = conn.execute(
-        "INSERT INTO runs(pair_id, pair_name, kind, trigger, started, status) VALUES (?,?,?,?,?,?)",
-        (pair_id, pair_name, kind, trigger, _now(), RUNNING),
+        "INSERT INTO runs(pair_id, pair_name, kind, trigger, started, status, app_version) VALUES (?,?,?,?,?,?,?)",
+        (pair_id, pair_name, kind, trigger, _now(), RUNNING, __version__),
     )
     conn.commit()
     run_id = int(cur.lastrowid)
@@ -62,6 +63,7 @@ def start(conn: sqlite3.Connection, pair_id: str, pair_name: str, kind: str, tri
     handler = logging.FileHandler(log_path, encoding="utf-8")
     handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)-7s %(message)s"))
     logger.addHandler(handler)
+    logger.info("FileSync %s, run %d", __version__, run_id)
     return run_id, logger
 
 

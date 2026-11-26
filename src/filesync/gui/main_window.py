@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
 import shutil
 from dataclasses import dataclass
 
+from .. import __version__
 from .. import config as config_mod
 from .. import db, engine, history, space
 from ..dest import DestWriter
@@ -50,7 +51,7 @@ class MainWindow(QMainWindow):
 
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("FileSync")
+        self.setWindowTitle(f"FileSync {__version__}")
         self.setWindowIcon(dot_icon(STATUS_COLORS["ok"]))
         self.resize(1100, 680)
         self.cfg = config_mod.load()

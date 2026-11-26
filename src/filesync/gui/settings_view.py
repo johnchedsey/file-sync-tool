@@ -4,14 +4,14 @@ from __future__ import annotations
 
 import sys
 
-from PySide6.QtCore import QTime
+from PySide6.QtCore import Qt, QTime
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout, QGroupBox, QHBoxLayout, QLabel, QMessageBox, QPushButton,
     QSpinBox, QTimeEdit, QVBoxLayout, QWidget,
 )
 
+from .. import __version__, appdata, db, scheduler
 from .. import config as config_mod
-from .. import scheduler
 
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 RUN_VALUE = "FileSync"
@@ -127,6 +127,13 @@ class SettingsView(QWidget):
         save.clicked.connect(self._save)
         lay.addWidget(save)
         lay.addStretch()
+        about = QLabel(
+            f"FileSync version {__version__} · database schema {db.SCHEMA_VERSION} · "
+            f"settings, history and logs in {appdata.home()}"
+        )
+        about.setStyleSheet("color: gray")
+        about.setTextInteractionFlags(about.textInteractionFlags() | Qt.TextInteractionFlag.TextSelectableByMouse)
+        lay.addWidget(about)
         self._refresh_status()
 
     def _refresh_status(self) -> None:

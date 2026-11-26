@@ -7,6 +7,7 @@ import csv
 import os
 import sys
 
+from . import __version__
 from . import config as config_mod
 from . import db, engine, history, safety
 from .config import FolderPair
@@ -239,6 +240,7 @@ def cmd_schedule(args, cfg) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="filesync", description="Echo-style backup with quarantine. Never modifies the source.")
+    ap.add_argument("--version", action="version", version=f"FileSync {__version__}")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     pp = sub.add_parser("pair", help="manage folder pairs")

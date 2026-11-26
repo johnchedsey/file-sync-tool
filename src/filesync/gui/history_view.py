@@ -9,7 +9,7 @@ from PySide6.QtWidgets import QHBoxLayout, QHeaderView, QPushButton, QTableWidge
 from .. import db, history
 from .common import fmt_bytes, item, open_in_explorer, text_color
 
-COLS = ["Started", "Pair", "Trigger", "Status", "Message", "Copied", "Updated", "Moved", "Quarantined", "Written"]
+COLS = ["Started", "Pair", "Trigger", "Status", "Message", "Copied", "Updated", "Moved", "Quarantined", "Written", "Version"]
 
 
 class HistoryView(QWidget):
@@ -48,9 +48,10 @@ class HistoryView(QWidget):
                 rec.started.replace("T", " "), rec.pair_name, rec.trigger, rec.status, rec.message or "",
                 done.get("copied", ""), done.get("updated", ""), done.get("moved", ""), done.get("quarantined", ""),
                 fmt_bytes(done["bytes_copied"]) if "bytes_copied" in done else "",
+                rec.app_version or "before 0.2.0",
             ]
             for c, v in enumerate(cells):
-                it = item(v, rec.id if c == 0 else None, align_right=c >= 5)
+                it = item(v, rec.id if c == 0 else None, align_right=5 <= c <= 9)
                 if c == 3:
                     it.setForeground(QColor(text_color(rec.status, self)))
                 self.table.setItem(r, c, it)

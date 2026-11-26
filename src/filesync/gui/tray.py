@@ -6,6 +6,7 @@ from PySide6.QtCore import QTimer
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
+from .. import __version__
 from .. import config as config_mod
 from .. import db, history
 from ..dest import DestWriter
@@ -106,7 +107,7 @@ class Tray(QSystemTrayIcon):
         lines = [f"{r.pair_name}: {r.status} ({r.started[5:16].replace('T', ' ')})" for r in latest_per_pair.values()]
         if held:
             lines.append(f"Quarantine: {held:,} files awaiting review ({fmt_bytes(held_bytes)})")
-        self.setToolTip("FileSync\n" + "\n".join(lines[:6]))
+        self.setToolTip(f"FileSync {__version__}\n" + "\n".join(lines[:6]))
 
         # notify about runs that finished since the last poll (including scheduled ones)
         finished = [r for r in runs if r.status != history.RUNNING]

@@ -82,6 +82,21 @@ filesync-gui                          # GUI and tray app (--minimized for startu
 schtasks /Query /TN FileSync\Nightly /V
 ```
 
+## Versioning and releasing
+
+- **Semantic Versioning.** While on 0.x, bump MINOR for features or behaviour changes and PATCH for fixes only. 1.0.0 is the first release considered stable.
+- **One source of truth:** `src/filesync/__init__.py` `__version__`. `pyproject.toml` reads it (`dynamic = ["version"]`); never hard-code the version anywhere else.
+- **`CHANGELOG.md`:** record changes under `## [Unreleased]` as you go. `tests/test_versioning.py` fails if the newest released heading doesn't match `__version__`.
+- The version is shown in the window title, tray tooltip, Settings tab and `filesync --version`, and is stored per run (`runs.app_version`, plus the first line of each run log).
+- **Database schema:** `db.SCHEMA_VERSION` is kept in `PRAGMA user_version`. To change the schema: update `SCHEMA` (for new databases), add `MIGRATIONS[n]` (upgrades n → n+1 for existing databases), bump `SCHEMA_VERSION`, and add an upgrade test. A database newer than the app is refused rather than modified.
+
+**To release X.Y.Z:**
+1. Set `__version__ = "X.Y.Z"`.
+2. In `CHANGELOG.md`, rename `## [Unreleased]` to `## [X.Y.Z] - YYYY-MM-DD` and add a fresh empty `## [Unreleased]` above it.
+3. Run `pytest`, then `pip install -e .` so the installed metadata matches.
+4. Commit as "Release X.Y.Z" and merge into `main`.
+5. On `main`, tag the release (`git tag -a vX.Y.Z -m "FileSync X.Y.Z"`), then push it (`git push origin main vX.Y.Z`). Only tag or push when the user asks.
+
 ## Testing rules
 
 - Every engine test uses the source-snapshot fixture: paths, sizes, modified times, attributes and SHA-256 are recorded before the test and asserted unchanged afterwards. Do not add engine tests without it.
