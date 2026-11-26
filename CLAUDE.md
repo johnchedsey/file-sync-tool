@@ -96,6 +96,9 @@ schtasks /Query /TN FileSync\Nightly /V
 3. Run `pytest`, then `pip install -e .` so the installed metadata matches.
 4. Commit as "Release X.Y.Z" and merge into `main`.
 5. On `main`, tag the release (`git tag -a vX.Y.Z -m "FileSync X.Y.Z"`), then push it (`git push origin main vX.Y.Z`). Only tag or push when the user asks.
+6. Create the GitHub release from that version's changelog section. The notes are the section body, without its `## [X.Y.Z]` heading. Write them to a temp file (a scratch file, not inside the repo), then run:
+   `gh release create vX.Y.Z --verify-tag --title "FileSync X.Y.Z" --notes-file <notes.md> --latest`
+   Check with `gh release list`; the new release should be marked **Latest**. Releases are published to GitHub, so only create them when the user asks.
 
 ## Testing rules
 
