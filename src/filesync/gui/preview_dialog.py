@@ -4,8 +4,13 @@ How approval works:
 - Click rows in the summary to approve those kinds of change. Click again to deselect.
   Several rows can be selected. "Run" then performs only those changes.
 - With no rows selected, ticking "I have reviewed the quarantine list" approves every change.
+  The box stays disabled until the quarantine list has been shown.
 - Info rows (unchanged, kept, skipped, old versions) can be clicked to see their files,
   but they can't be selected.
+
+File list: "Show:" picks the Quarantine list (everything that will go to quarantine, the
+default whenever there is any), All changes (in run order), or one summary category.
+Each file shows its step (1 quarantine, 3 write) and the action that will be taken.
 """
 
 from __future__ import annotations
@@ -42,30 +47,76 @@ ROWS = [
 LABELS = {k: lbl for k, lbl, _ in ROWS}
 KEY_ROLE = Qt.ItemDataRole.UserRole
 
+# Extra file-list views (not summary rows)
+V_QUARANTINE = "__quarantine__"  # everything that goes to quarantine
+V_ALL = "__all__"  # every change, in the order the sync performs them
+LABELS[V_QUARANTINE] = "Quarantine list"
+LABELS[V_ALL] = "All changes"
+ALL_ORDER = ["quarantine_deleted", "moved", "folders_remove", "updated", "folders_create", "new", "attributes",
+             "protected", "skipped"]
+QUARANTINE_KEYS = {V_QUARANTINE, "quarantine_deleted", "quarantine_replaced"}
+MAX_ROWS = 20000
 
-def detail_rows(plan: Plan, key: str) -> list[tuple[str, int, str]]:
-    """(path, size, note) rows for one summary line."""
+A_QUARANTINE = "Move to quarantine"
+#: Which step of the sync performs each action (1 = quarantine, 3 = write; step 2 is the review)
+STEP_OF = {
+    A_QUARANTINE: "1", "Move within backup": "1", "Remove folder if empty": "1",
+    "Replace with newer version": "3", "Create folder": "3", "Copy to backup": "3", "Update attributes": "3",
+}
+
+
+D_OLD_VERSION = "old version of an updated file"
+
+
+def step_for(action: str, details: str) -> str:
+    """The sync step that performs a row's action. Old versions of updated files are
+    quarantined in step 3, only after the new version has been copied."""
+    if action == A_QUARANTINE and details.startswith(D_OLD_VERSION):
+        return "3"
+    return STEP_OF.get(action, "–")
+
+
+def detail_rows(plan: Plan, key: str) -> list[tuple[str, str, int, str]]:
+    """(action, path, size, details) rows for a summary line or one of the extra views."""
+    if key == V_QUARANTINE:
+        return detail_rows(plan, "quarantine_deleted") + detail_rows(plan, "quarantine_replaced")
+    if key == V_ALL:
+        return [r for k in ALL_ORDER for r in detail_rows(plan, k)]
     if key == "new":
-        return [(c.entry.rel, c.entry.size, "") for c in plan.copies]
+        return [("Copy to backup", c.entry.rel, c.entry.size, "") for c in plan.copies]
     if key == "updated":
-        return [(u.entry.rel, u.entry.size, f"backup: {fmt_bytes(u.old.size)}") for u in plan.updates]
+        return [("Replace with newer version", u.entry.rel, u.entry.size, "old copy → quarantine")
+                for u in plan.updates]
     if key == "moved":
-        return [(m.entry.rel, m.entry.size, f"from {m.old.rel}") for m in plan.moves]
+        return [("Move within backup", m.entry.rel, m.entry.size, f"from {m.old.rel}") for m in plan.moves]
     if key == "quarantine_deleted":
-        return [(q.old.rel, q.old.size, "") for q in plan.quarantines]
+        return [(A_QUARANTINE, q.old.rel, q.old.size, "deleted from source") for q in plan.quarantines]
     if key == "quarantine_replaced":
-        return [(u.old.rel, u.old.size, "old version") for u in plan.updates]
+        return [(A_QUARANTINE, u.old.rel, u.old.size, D_OLD_VERSION) for u in plan.updates]
     if key == "attributes":
-        return [(a.entry.rel, 0, f"{a.old_attrs:#x} → {a.entry.attrs:#x}") for a in plan.attrs]
+        return [("Update attributes", a.entry.rel, 0, f"{a.old_attrs:#x} → {a.entry.attrs:#x}") for a in plan.attrs]
     if key == "protected":
-        return [(p.rel, p.size, "left untouched") for p in plan.protected]
+        return [("Keep, no change", p.rel, p.size, "source location couldn't be read") for p in plan.protected]
     if key == "skipped":
-        return [(s.rel + ("\\" if s.is_dir else ""), 0, s.reason) for s in plan.skipped]
+        return [("Skip", s.rel + ("\\" if s.is_dir else ""), 0, s.reason) for s in plan.skipped]
     if key == "folders_create":
-        return [(d, 0, "") for d in plan.mkdirs]
+        return [("Create folder", d, 0, "") for d in plan.mkdirs]
     if key == "folders_remove":
-        return [(d, 0, "if empty") for d in plan.rmdirs]
+        return [("Remove folder if empty", d, 0, "") for d in plan.rmdirs]
     return []
+
+
+def view_description(plan: Plan, key: str, shown: int) -> str:
+    """Title above the file list: what this list is and what will happen to it."""
+    nq = len(plan.quarantines) + len(plan.updates)
+    if key == V_QUARANTINE:
+        return (f"<b>Quarantine list: {nq:,} files</b> will be moved from the backup into the hidden "
+                "<i>_SyncTrash</i> folder. Nothing is permanently deleted; you can review them again after step 1.")
+    if key == V_ALL:
+        return f"<b>All changes</b> ({shown:,}), in the order the sync performs them."
+    if key == "unchanged":
+        return f"<b>Unchanged</b>: {plan.unchanged_files:,} files are already identical in the backup (not listed)."
+    return f"<b>{LABELS[key]}</b> ({shown:,})"
 
 
 class PreviewDialog(QDialog):
@@ -130,6 +181,8 @@ class PreviewDialog(QDialog):
         self.summary.verticalHeader().hide()
         self.summary.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.summary.setSelectionMode(QTableWidget.SelectionMode.MultiSelection)  # click toggles a row
+        # don't take focus on open: the focus outline on the first row looks like it's approved
+        self.summary.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
         self.summary.itemSelectionChanged.connect(self._update_buttons)
         self.summary.itemClicked.connect(self._row_clicked)
         split.addWidget(self.summary)
@@ -138,20 +191,29 @@ class PreviewDialog(QDialog):
         dl = QVBoxLayout(detail)
         dl.setContentsMargins(0, 0, 0, 0)
         frow = QHBoxLayout()
-        self.detail_title = QLabel()
-        frow.addWidget(self.detail_title)
-        frow.addStretch()
+        frow.addWidget(QLabel("Show:"))
+        self.view_box = QComboBox()
+        self.view_box.currentIndexChanged.connect(self._view_changed)
+        frow.addWidget(self.view_box, 1)
         self.filter = QLineEdit()
-        self.filter.setPlaceholderText("Filter paths…")
+        self.filter.setPlaceholderText("Filter by path, action or details…")
         self.filter.textChanged.connect(self._fill_detail)
         frow.addWidget(self.filter, 1)
         dl.addLayout(frow)
-        self.detail = QTableWidget(0, 3)
-        self.detail.setHorizontalHeaderLabels(["Path", "Size", "Note"])
-        self.detail.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.detail_title = QLabel()
+        self.detail_title.setWordWrap(True)
+        self.detail_title.setTextFormat(Qt.TextFormat.RichText)
+        dl.addWidget(self.detail_title)
+        self.detail = QTableWidget(0, 5)
+        self.detail.setHorizontalHeaderLabels(["Step", "Action", "Path", "Size", "Details"])
+        self.detail.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        self.detail.horizontalHeader().setSortIndicator(-1, Qt.SortOrder.AscendingOrder)  # keep run order until a header is clicked
         self.detail.verticalHeader().hide()
         self.detail.setSortingEnabled(True)
         dl.addWidget(self.detail)
+        self.cap_label = QLabel()
+        self.cap_label.setStyleSheet("color: gray")
+        dl.addWidget(self.cap_label)
         split.addWidget(detail)
         split.setSizes([360, 340])
         lay.addWidget(split, 1)
@@ -187,8 +249,11 @@ class PreviewDialog(QDialog):
         p = pr.pair
         self.header.setText(f"<b>{p.name}</b>: {p.source}  →  {p.backup}")
         self.reviewed.setChecked(False)
+        nq = (len(pr.plan.quarantines) + len(pr.plan.updates)) if pr.plan else 0
+        # The box only means something once the list it refers to has been shown.
+        self.quarantine_seen = nq == 0
         self.reviewed.setText(
-            "I have reviewed the quarantine list"
+            (f"I have reviewed the quarantine list ({nq:,} files)" if nq else "I have reviewed the changes")
             + (" and allow this large removal" if pr.mass_delete else "")
             + ". With no rows selected, this approves all changes."
         )
@@ -200,6 +265,11 @@ class PreviewDialog(QDialog):
             self.space_label.setText(f"<span style='color:{text_color('red', self)}'><b>Blocked:</b> {pr.error.message}</span>")
             self.summary.setRowCount(0)
             self.detail.setRowCount(0)
+            self.view_box.blockSignals(True)
+            self.view_box.clear()
+            self.view_box.blockSignals(False)
+            self.detail_title.setText("")
+            self.cap_label.setText("")
             self._update_buttons()
             return
         plan = pr.plan
@@ -241,15 +311,49 @@ class PreviewDialog(QDialog):
             parts.append(f"<span style='color:{text_color('amber', self)}'><b>Needs review:</b> {pr.mass_delete}</span>")
         parts.append(f"<span style='color:gray'>NTFS last-access updates: {pr.last_access}</span>")
         self.space_label.setText("<br>".join(parts))
-        self.current_key = first_nonzero or "unchanged"
+        self._fill_view_box(plan, counts)
+        # Open on the quarantine list whenever anything goes to quarantine (in batch mode: the current batch).
+        if nq:
+            self.current_key = "quarantine_deleted" if self.batches else V_QUARANTINE
+        else:
+            self.current_key = V_ALL if not plan.is_empty else (first_nonzero or "unchanged")
         for key in self.preselect:  # e.g. reopening after a batch: keep the same rows approved
             r = next((i for i, (k, _, _) in enumerate(ROWS) if k == key), None)
             if r is not None and self.summary.item(r, 0).flags() & Qt.ItemFlag.ItemIsSelectable:
                 self.summary.selectRow(r)
-                self.current_key = key
-        self.detail_title.setText(LABELS[self.current_key])
-        self._fill_detail()
+        # no focus outline on a row: it looks selected (approved) when it isn't
+        from PySide6.QtCore import QItemSelectionModel, QModelIndex
+
+        self.summary.selectionModel().setCurrentIndex(QModelIndex(), QItemSelectionModel.SelectionFlag.NoUpdate)
+        self._set_view(self.current_key)
         self._update_buttons()
+
+    # ------------------------------------------------------------------ file list views
+    def _fill_view_box(self, plan: Plan, counts: dict) -> None:
+        nq = len(plan.quarantines) + len(plan.updates)
+        n_all = sum(len(detail_rows(plan, k)) for k in ALL_ORDER)
+        self.view_box.blockSignals(True)
+        self.view_box.clear()
+        self.view_box.addItem(f"Quarantine list: files that will be moved to quarantine ({nq:,})", V_QUARANTINE)
+        self.view_box.addItem(f"All changes, in the order they run ({n_all:,})", V_ALL)
+        for key, label, _ in ROWS:
+            self.view_box.addItem(f"{label} ({counts[key][0]:,})", key)
+        self.view_box.blockSignals(False)
+
+    def _set_view(self, key: str) -> None:
+        self.current_key = key
+        idx = self.view_box.findData(key)
+        if idx >= 0 and idx != self.view_box.currentIndex():
+            self.view_box.blockSignals(True)
+            self.view_box.setCurrentIndex(idx)
+            self.view_box.blockSignals(False)
+        self._fill_detail()
+
+    def _view_changed(self, idx: int) -> None:
+        key = self.view_box.itemData(idx)
+        if key:
+            self.current_key = key
+            self._fill_detail()
 
     # ------------------------------------------------------------------ batches
     def _setup_batches(self, pr: PreviewResult) -> None:
@@ -287,36 +391,62 @@ class PreviewDialog(QDialog):
         cell = self.summary.item(r, 0)
         if cell is not None and cell.flags() & Qt.ItemFlag.ItemIsSelectable and not self.summary.item(r, 0).isSelected():
             self.summary.selectRow(r)  # choosing a batch approves the quarantine row
-        self.current_key = "quarantine_deleted"
-        self.detail_title.setText(LABELS[self.current_key])
-        self._fill_detail()
+        self._set_view("quarantine_deleted")
         self._update_buttons()
 
     def _row_clicked(self, it) -> None:
-        key = self.summary.item(it.row(), 0).data(KEY_ROLE)
-        self.current_key = key
-        self.detail_title.setText(LABELS[key])
-        self._fill_detail()
+        self._set_view(self.summary.item(it.row(), 0).data(KEY_ROLE))
 
     def _fill_detail(self) -> None:
-        if not self.current.plan:
+        plan = self.current.plan
+        if not plan:
             return
+        key = self.current_key
         needle = self.filter.text().lower()
         bi = self._batch_index()
-        if self.current_key == "quarantine_deleted" and bi is not None:
-            title = f"{LABELS[self.current_key]}: batch {bi + 1} of {len(self.batches)}"
-            self.detail_title.setText(title)
-            source = [(q.old.rel, q.old.size, f"batch {bi + 1}") for q in self.batches[bi]]
+        if key == "quarantine_deleted" and bi is not None:
+            source = [(A_QUARANTINE, q.old.rel, q.old.size, f"deleted from source · batch {bi + 1}")
+                      for q in self.batches[bi]]
+            title = (f"<b>Quarantine list, batch {bi + 1} of {len(self.batches)}: {len(source):,} files</b> "
+                     "deleted from the source will be moved from the backup into the hidden <i>_SyncTrash</i> "
+                     "folder. Nothing is permanently deleted.")
         else:
-            source = detail_rows(self.current.plan, self.current_key)
-        rows = [r for r in source if needle in r[0].lower()]
+            source = detail_rows(plan, key)
+            title = view_description(plan, key, len(source))
+        if self.batches and key == V_QUARANTINE:
+            batch_of = {q.old.rel: i + 1 for i, b in enumerate(self.batches) for q in b}
+            source = [(a, p, s, f"{d} · batch {batch_of[p]}" if p in batch_of else d) for a, p, s, d in source]
+        self.detail_title.setText(title)
+        if key in QUARANTINE_KEYS and not self.quarantine_seen:
+            self.quarantine_seen = True
+            self._update_buttons()
+        rows = [r for r in source if needle in f"{r[0]} {r[1]} {r[3]}".lower()]
+        shown = rows[:MAX_ROWS]
+        quarantine_color = QColor(text_color("amber", self))
+        bold = QFont(self.detail.font())
+        bold.setBold(True)
         self.detail.setSortingEnabled(False)
-        self.detail.setRowCount(min(len(rows), 20000))
-        for i, (path, size, note) in enumerate(rows[:20000]):
-            self.detail.setItem(i, 0, item(path))
-            self.detail.setItem(i, 1, item(fmt_bytes(size) if size else "", align_right=True))
-            self.detail.setItem(i, 2, item(note))
+        self.detail.setRowCount(len(shown))
+        for i, (action, path, size, details) in enumerate(shown):
+            a = item(action)
+            if action == A_QUARANTINE:
+                a.setForeground(quarantine_color)
+                a.setFont(bold)
+            self.detail.setItem(i, 0, item(step_for(action, details)))
+            self.detail.setItem(i, 1, a)
+            self.detail.setItem(i, 2, item(path))
+            self.detail.setItem(i, 3, item(fmt_bytes(size) if size else "", size, align_right=True))
+            self.detail.setItem(i, 4, item(details))
         self.detail.setSortingEnabled(True)
+        self.detail.resizeColumnToContents(0)
+        self.detail.resizeColumnToContents(1)
+        if len(rows) > MAX_ROWS:
+            self.cap_label.setText(f"Showing the first {MAX_ROWS:,} of {len(rows):,}. Use the filter, "
+                                   "or Export CSV for the full list.")
+        elif needle and len(rows) != len(source):
+            self.cap_label.setText(f"{len(rows):,} of {len(source):,} match the filter.")
+        else:
+            self.cap_label.setText("")
 
     # ------------------------------------------------------------------ approval
     def selected_categories(self) -> list[str]:
@@ -328,6 +458,11 @@ class PreviewDialog(QDialog):
         plan = pr.plan
         sel = self.selected_categories()
         self.clear_btn.setEnabled(bool(sel))
+        seen = getattr(self, "quarantine_seen", True)
+        self.reviewed.setEnabled(seen)
+        self.reviewed.setToolTip("" if seen else "Open the quarantine list first (Show: Quarantine list).")
+        if not seen and self.reviewed.isChecked():
+            self.reviewed.setChecked(False)
         if pr.blocking or plan is None:
             self.run_btn.setText("Run")
             self.run_btn.setEnabled(False)
@@ -390,11 +525,11 @@ class PreviewDialog(QDialog):
             return
         with open(path, "w", newline="", encoding="utf-8") as f:
             w = csv.writer(f)
-            w.writerow(["pair", "change", "path", "size", "note"])
+            w.writerow(["pair", "step", "action", "path", "size", "details"])
             for r in self.results:
                 if r.plan:
-                    for key, label, _ in ROWS:
-                        if key == "unchanged":
-                            continue
-                        for p, size, note in detail_rows(r.plan, key):
-                            w.writerow([r.pair.name, label, p, size, note])
+                    for key in ALL_ORDER[:3] + ["quarantine_replaced"] + ALL_ORDER[3:]:
+                        step = "1 quarantine" if key in ("quarantine_deleted", "moved", "folders_remove") else (
+                            "-" if key in ("protected", "skipped") else "3 write")
+                        for action, p, size, details in detail_rows(r.plan, key):
+                            w.writerow([r.pair.name, step, action, p, size, details])

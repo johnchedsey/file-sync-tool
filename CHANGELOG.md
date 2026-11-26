@@ -11,6 +11,18 @@ Each version is tagged in git as `vX.Y.Z`. See "Releasing" in [CLAUDE.md](CLAUDE
 
 ## [Unreleased]
 
+### Added
+- The preview has a **Quarantine list** view showing every file that will go to quarantine: files deleted from the source and old versions of updated files. It's the default view whenever anything will be quarantined.
+- An **All changes** view lists every file in the order the sync handles it.
+- The preview's file list has **Step** and **Action** columns, for example "Move to quarantine", "Copy to backup", "Replace with newer version". Quarantine actions are highlighted.
+
+### Changed
+- "I have reviewed the quarantine list" shows how many files the list contains, and stays disabled until the list has been shown.
+- The CSV export includes the step and action for each file.
+
+### Fixed
+- The preview's file list silently stopped at 20,000 rows. It now says how many are shown and points to the filter or CSV export.
+
 ## [0.2.0] - 2026-11-26
 
 ### Added

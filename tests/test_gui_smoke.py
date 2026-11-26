@@ -203,3 +203,71 @@ def test_review_stop_skips_write(qapp, env, monkeypatch):
     assert "stopped after review" in w.status.text()
     w.keep_in_tray = False
     w.close()
+
+
+def test_preview_shows_quarantine_list_and_actions(qapp, env):
+    from conftest import T0
+
+    from filesync.gui.preview_dialog import A_QUARANTINE, V_ALL, V_QUARANTINE, PreviewDialog
+
+    env.s("keep.jpg", b"K")
+    env.s("gone.jpg", b"GONE")
+    env.s("changed.jpg", b"v1")
+    env.run()
+    os.remove(os.path.join(env.src, "gone.jpg"))
+    env.s("changed.jpg", b"v2!", mtime=T0 + 100)
+    env.s("new.jpg", b"NEW!!")
+    with env.source_unchanged():
+        pr = engine.preview(env.pair, env.cfg, env.conn)
+    dlg = PreviewDialog([pr], [env.src])
+
+    def rows():
+        return [(dlg.detail.item(r, 1).text(), dlg.detail.item(r, 2).text(), dlg.detail.item(r, 4).text())
+                for r in range(dlg.detail.rowCount())]
+
+    # opens on the quarantine list: deleted file + old version of the updated file
+    assert dlg.current_key == V_QUARANTINE and dlg.view_box.currentData() == V_QUARANTINE
+    assert "Quarantine list: 2 files" in dlg.detail_title.text()
+    assert sorted(rows()) == [
+        (A_QUARANTINE, "changed.jpg", "old version of an updated file"),
+        (A_QUARANTINE, "gone.jpg", "deleted from source"),
+    ]
+    assert dlg.reviewed.isEnabled() and "quarantine list (2 files)" in dlg.reviewed.text()
+    steps = {dlg.detail.item(r, 2).text(): dlg.detail.item(r, 0).text() for r in range(dlg.detail.rowCount())}
+    assert steps == {"gone.jpg": "1", "changed.jpg": "3"}  # old versions move only after the new copy (step 3)
+
+    # all changes, in run order, each with its action
+    dlg._set_view(V_ALL)
+    acts = [(a, p) for a, p, _ in rows()]
+    assert acts == [(A_QUARANTINE, "gone.jpg"), ("Replace with newer version", "changed.jpg"), ("Copy to backup", "new.jpg")]
+    assert [dlg.detail.item(r, 0).text() for r in range(3)] == ["1", "3", "3"]
+
+    # the review box stays disabled until the quarantine list has been shown
+    dlg.quarantine_seen = False
+    dlg._update_buttons()
+    assert not dlg.reviewed.isEnabled()
+    dlg._set_view(V_QUARANTINE)
+    assert dlg.reviewed.isEnabled()
+
+
+def test_preview_without_quarantine_opens_all_changes(qapp, env):
+    from filesync.gui.preview_dialog import V_ALL, PreviewDialog
+
+    env.s("a.jpg", b"A")
+    with env.source_unchanged():
+        pr = engine.preview(env.pair, env.cfg, env.conn)
+    dlg = PreviewDialog([pr], [env.src])
+    assert dlg.current_key == V_ALL and dlg.reviewed.isEnabled()
+    assert "I have reviewed the changes" in dlg.reviewed.text()
+
+
+def test_preview_says_when_list_is_capped(qapp, env, monkeypatch):
+    from filesync.gui import preview_dialog as pd
+
+    for i in range(5):
+        env.s(f"f{i}.jpg", f"{i}".encode())
+    monkeypatch.setattr(pd, "MAX_ROWS", 3)
+    with env.source_unchanged():
+        pr = engine.preview(env.pair, env.cfg, env.conn)
+    dlg = pd.PreviewDialog([pr], [env.src])
+    assert dlg.detail.rowCount() == 3 and "first 3 of 5" in dlg.cap_label.text()
