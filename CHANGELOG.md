@@ -11,6 +11,12 @@ Each version is tagged in git as `vX.Y.Z`. See "Releasing" in [CLAUDE.md](CLAUDE
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-11-27
+
+### Changed
+- The write step's run message now reads `Writes completed: x New, x Updated, xx.x GB Written`.
+- On the Folder pairs tab, a run that finished with warnings shows only `Warning: <reason>` in the Status column (in amber). The full message is in the cell's tooltip and on the History tab.
+
 ## [0.4.0] - 2026-11-27
 
 ### Added
