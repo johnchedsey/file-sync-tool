@@ -11,6 +11,8 @@ Each version is tagged in git as `vX.Y.Z`. See "Releasing" in [CLAUDE.md](CLAUDE
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-11-27
+
 ### Added
 - **The PC no longer goes to sleep by itself during a sync.** This applies to scheduled, CLI and GUI syncs. The display can still turn off, and closing the lid or choosing Sleep still puts the PC to sleep. While a sync is paused, or between the stages of a staged sync, the PC can sleep as usual.
 - You can now change the **source and backup folders** of a pair that has already synced, in **Edit folder pair**. Before anything is saved, FileSync checks the new folders and explains what the change means:
