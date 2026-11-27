@@ -298,8 +298,8 @@ def _outcome_message(phase, partial, effective, quarantine_rels, plan, pr, res, 
         what = (f"Quarantine step done: {d['quarantined']:,} quarantined, {d['moved']:,} moved, "
                 f"{d['folders_removed']:,} folders removed")
     elif phase == "write":
-        what = (f"Write step done: {d['copied']:,} new, {d['updated']:,} updated, "
-                f"{space.fmt_bytes(d['bytes_copied'])} written")
+        what = (f"Writes completed: {d['copied']:,} New, {d['updated']:,} Updated, "
+                f"{space.fmt_bytes(d['bytes_copied'])} Written")
     elif partial or quarantine_rels is not None:
         cats = sorted(effective, key=ACTION_CATEGORIES.index)
         labels = [CATEGORY_LABELS[c] for c in cats if c != "quarantine_deleted" or quarantine_rels is None]
@@ -314,8 +314,17 @@ def _outcome_message(phase, partial, effective, quarantine_rels, plan, pr, res, 
     if left:
         what += "; not approved yet: " + ", ".join(CATEGORY_LABELS[c] for c in left)
     if concerns:
-        what += ". Warning: " + " ".join(concerns) if status == history.WARNINGS else ". " + " ".join(concerns)
+        what += WARNING_SEP + " ".join(concerns) if status == history.WARNINGS else ". " + " ".join(concerns)
     return status, what
+
+
+WARNING_SEP = ". Warning: "
+
+
+def split_warning(message: str) -> tuple[str, str | None]:
+    """Split a run message into (what the run did, the warning text or None)."""
+    what, sep, warning = message.partition(WARNING_SEP)
+    return (what, warning) if sep else (message, None)
 
 
 class StopSignal(threading.Event):

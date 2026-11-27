@@ -43,7 +43,7 @@ def test_write_phase_after_clear(env):
     assert out.result.done["copied"] == 1 and out.result.done["updated"] == 1
     assert env.preview().plan.is_empty
     # the write step of an all-approved staged sync is not "partial"
-    assert out.message.startswith("Write step done: 1 new, 1 updated") and "Partial" not in out.message
+    assert out.message.startswith("Writes completed: 1 New, 1 Updated") and "Partial" not in out.message
     assert "not approved" not in out.message
 
 

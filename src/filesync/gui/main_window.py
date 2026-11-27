@@ -32,6 +32,16 @@ from . import paused_job, ui_state
 COLS = ["Name", "Source", "Backup", "Last sync", "Status", "Quarantine"]
 
 
+def _status_text(last) -> str:
+    """Status cell text. A warnings run shows just its warning ("Warning: …"); the
+    full message stays in the cell's tooltip and the History tab."""
+    if last.status == history.WARNINGS:
+        _what, warning = engine.split_warning(last.message)
+        if warning:
+            return f"Warning: {warning}"
+    return f"{last.status}: {last.message}"
+
+
 @dataclass
 class SyncSession:
     """What the user approved in the preview, carried across the staged sync."""
@@ -154,11 +164,12 @@ class MainWindow(QMainWindow):
                 cells = [
                     item(p.name + ("" if p.enabled else " (off)")), item(p.source), item(p.backup),
                     item(last.started.replace("T", " ") if last else "—"),
-                    item(f"{status}: {last.message}" if last else status),
+                    item(_status_text(last) if last else status),
                     item(f"{held[0]:,} files ({fmt_bytes(held[1])})" if held[0] else "empty"),
                 ]
                 if last:
                     cells[4].setForeground(QColor(text_color(last.status, self)))
+                    cells[4].setToolTip(f"{last.status}: {last.message}")
                 for c, cell in enumerate(cells):
                     self.table.setItem(r, c, cell)
         finally:

@@ -397,3 +397,19 @@ def test_preview_says_backup_folder_will_be_created(qapp, env):
     assert pr.backup_created
     dlg = PreviewDialog([pr], [env.src])
     assert "doesn't exist yet" in dlg.space_label.text()
+
+
+def test_pairs_status_text_for_ok_and_warning_runs():
+    from types import SimpleNamespace
+
+    from filesync import history
+    from filesync.gui.main_window import _status_text
+
+    ok = SimpleNamespace(status=history.OK, message="Writes completed: 3 New, 1 Updated, 1.5 GB Written")
+    assert _status_text(ok) == "ok: Writes completed: 3 New, 1 Updated, 1.5 GB Written"
+
+    warn = SimpleNamespace(status=history.WARNINGS, message="Writes completed: 3 New, 1 Updated, 1.5 GB Written"
+                           ". Warning: 2 source items skipped because they couldn't be read")
+    assert _status_text(warn) == "Warning: 2 source items skipped because they couldn't be read"
+
+    assert engine.split_warning("Backup is up to date") == ("Backup is up to date", None)
