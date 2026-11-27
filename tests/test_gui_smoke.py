@@ -342,3 +342,58 @@ def test_every_column_is_draggable(qapp, env):
     dlg.reject()
     w.keep_in_tray = False
     w.close()
+
+
+
+def test_pair_dialog_changes_folders_of_synced_pair(qapp, env, monkeypatch):
+    from filesync.gui.pair_dialog import PairDialog
+
+    env.s("a.jpg", b"A")
+    env.run()
+    cfg = config_mod.load()
+    pair = cfg.pairs[0]
+    old = (pair.id, pair.source, pair.backup, pair.backup_id)
+    new_backup = os.path.join(env.base, "elsewhere")
+
+    dlg = PairDialog(cfg, pair)
+    assert not dlg.source.isReadOnly() and dlg._backup_browse.isEnabled()
+    dlg.backup.setText(new_backup)
+    asked = []
+    monkeypatch.setattr(dlg, "_confirm_folder_change", lambda ch: asked.append(ch) or False)
+    dlg._accept()  # cancelled at the confirmation: nothing changes
+    assert len(asked) == 1 and asked[0].new_backup
+    assert (pair.id, pair.source, pair.backup, pair.backup_id) == old
+    assert dlg.result() != QtWidgets.QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(dlg, "_confirm_folder_change", lambda ch: True)
+    dlg._accept()
+    assert dlg.result() == QtWidgets.QDialog.DialogCode.Accepted
+    assert dlg.folder_change is not None
+    assert pair.backup == new_backup and pair.backup_id is None and pair.id != old[0]
+    assert not os.path.exists(new_backup)  # nothing is written until the next sync
+
+
+def test_pair_dialog_refusal_leaves_pair_unchanged(qapp, env, monkeypatch):
+    from filesync.gui.pair_dialog import PairDialog
+
+    cfg = config_mod.load()
+    pair = cfg.pairs[0]
+    warned = []
+    monkeypatch.setattr(QtWidgets.QMessageBox, "warning", lambda *a: warned.append(a))
+    dlg = PairDialog(cfg, pair)
+    dlg.name.setText("renamed")
+    dlg.backup.setText(os.path.join(env.src, "inside"))
+    dlg._accept()
+    assert warned and warned[0][1] == "Not allowed"
+    assert pair.name == "music" and pair.backup == env.dst
+
+
+def test_preview_says_backup_folder_will_be_created(qapp, env):
+    from filesync.gui.preview_dialog import PreviewDialog
+
+    env.s("a.jpg", b"A")
+    env.pair.backup = os.path.join(env.base, "not-yet")
+    pr = env.preview()
+    assert pr.backup_created
+    dlg = PreviewDialog([pr], [env.src])
+    assert "doesn't exist yet" in dlg.space_label.text()

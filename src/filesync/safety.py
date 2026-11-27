@@ -44,11 +44,17 @@ def check_paths(pair: FolderPair, all_source_roots: list[str]) -> None:
 
 
 def check_pair_against_all(pair: FolderPair, all_pairs: list[FolderPair]) -> None:
-    """A pair's backup must not overlap any source, and its source must not overlap any other pair's backup."""
+    """A pair's backup must not overlap any source or any other pair's backup, and its source
+    must not overlap any other pair's backup."""
     others = [p for p in all_pairs if p is not pair]
     check_paths(pair, [os.path.abspath(p.source) for p in others] + [os.path.abspath(pair.source)])
     for p in others:
         check_paths(FolderPair(name=p.name, source=pair.source, backup=p.backup), [os.path.abspath(pair.source)])
+        # Two pairs sharing (or nesting) a backup would each quarantine the other's files.
+        if winfs.is_within(pair.backup, p.backup) or winfs.is_within(p.backup, pair.backup):
+            raise SafetyError(
+                "overlap", f"backup {os.path.abspath(pair.backup)!r} overlaps the backup of pair {p.name!r} ({p.backup!r})"
+            )
 
 
 def check_source(reader: SourceReader, pair: FolderPair) -> None:
@@ -74,8 +80,22 @@ def check_source(reader: SourceReader, pair: FolderPair) -> None:
             )
 
 
+def backup_to_be_created(writer: DestWriter, pair: FolderPair) -> bool:
+    """True when the backup folder doesn't exist yet but the first sync may create it:
+    the pair has never synced and the drive (some folder above it) is there."""
+    return (
+        pair.backup_id is None
+        and not os.path.exists(winfs.long_path(writer.root))
+        and winfs.existing_ancestor(writer.root) is not None
+    )
+
+
 def check_backup(writer: DestWriter, pair: FolderPair) -> None:
+    if backup_to_be_created(writer, pair):
+        return  # first sync: engine.init_pair creates the folder and writes the marker
     if not os.path.isdir(winfs.long_path(writer.root)):
+        if os.path.exists(winfs.long_path(writer.root)):
+            raise SafetyError("backup_not_folder", f"The backup path {writer.root} is a file, not a folder.")
         raise SafetyError("backup_missing", f"Backup folder not found: {writer.root}. Is the drive connected?")
     marker = writer.read_bytes(MARKER_FILE)
     if pair.backup_id is None:

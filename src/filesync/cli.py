@@ -53,6 +53,8 @@ def _print_preview(pr: engine.PreviewResult, details: bool) -> None:
             print(f"    - {m}")
     if pr.mass_delete:
         print(f"  NEEDS REVIEW: {pr.mass_delete}")
+    if pr.backup_created:
+        print(f"  The backup folder {pr.pair.backup} doesn't exist yet. The sync creates it.")
     print(f"  NTFS last-access updates: {pr.last_access}")
     if details:
         for title, items in _detail_rows(pr.plan):

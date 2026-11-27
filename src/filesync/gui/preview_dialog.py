@@ -16,6 +16,7 @@ Each file shows its step (1 quarantine, 3 write) and the action that will be tak
 from __future__ import annotations
 
 import csv
+import html
 import os
 
 from PySide6.QtCore import Qt, Signal
@@ -322,6 +323,8 @@ class PreviewDialog(QDialog):
             parts += [f"<span style='color:{color if i == 0 else 'inherit'}'>• {m}</span>" for i, m in enumerate(sp.messages)]
         if pr.mass_delete:
             parts.append(f"<span style='color:{text_color('amber', self)}'><b>Needs review:</b> {pr.mass_delete}</span>")
+        if pr.backup_created:
+            parts.append(f"The backup folder {html.escape(pr.pair.backup)} doesn't exist yet. The sync creates it.")
         parts.append(f"<span style='color:gray'>NTFS last-access updates: {pr.last_access}</span>")
         self.space_label.setText("<br>".join(parts))
         self._fill_view_box(plan, counts)

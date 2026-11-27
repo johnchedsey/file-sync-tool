@@ -92,7 +92,7 @@ def check(needs: list[SpaceNeed], settings: Settings, quarantine_bytes: int = 0,
     root = needs[0].dst_root
     vol = winfs.volume_info(root)
     fs_name = vol.fs_name if vol else ""
-    usage = shutil.disk_usage(_existing_ancestor(root))
+    usage = shutil.disk_usage(winfs.existing_ancestor(root) or os.path.abspath(root))
     needed = sum(n.needed for n in needs)
     peak = needed + max(n.largest for n in needs)
     free_after = usage.free - needed
@@ -135,13 +135,3 @@ def check(needs: list[SpaceNeed], settings: Settings, quarantine_bytes: int = 0,
         level, vol.mount_point if vol else root, fs_name, usage.total, usage.free, needed, peak, free_after,
         reserve, quarantine_bytes, msgs, reclaimable,
     )
-
-
-def _existing_ancestor(path: str) -> str:
-    p = os.path.abspath(path)
-    while not os.path.exists(p):
-        parent = os.path.dirname(p)
-        if parent == p:
-            break
-        p = parent
-    return p

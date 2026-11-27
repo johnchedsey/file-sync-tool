@@ -7,7 +7,7 @@ from typing import Callable
 
 from PySide6.QtCore import QThread, Signal
 
-from .. import db
+from .. import db, power
 from ..engine import StopSignal
 
 
@@ -51,9 +51,10 @@ class Job(QThread):
         if self._go.is_set() or self.cancel.is_set():
             return
         self.paused.emit(True)
-        while not self._go.wait(0.2):
-            if self.cancel.is_set():
-                break
+        with power.allow_sleep():  # a paused sync never keeps the PC awake
+            while not self._go.wait(0.2):
+                if self.cancel.is_set():
+                    break
         self.paused.emit(False)
 
     def run(self) -> None:

@@ -80,6 +80,14 @@ def _now() -> str:
     return dt.datetime.now().isoformat(timespec="seconds")
 
 
+def held_totals(conn: sqlite3.Connection, pair_id: str) -> tuple[int, int]:
+    """Number and total size of the files a pair holds in quarantine."""
+    row = conn.execute(
+        "SELECT COUNT(*), COALESCE(SUM(size),0) FROM quarantine WHERE pair_id=? AND status='held'", (pair_id,)
+    ).fetchone()
+    return int(row[0]), int(row[1])
+
+
 class QuarantineStore:
     def __init__(self, conn: sqlite3.Connection, pair_id: str, writer: DestWriter):
         self.conn = conn
@@ -124,10 +132,7 @@ class QuarantineStore:
         return [QItem.from_row(r) for r in self.conn.execute(sql, args)]
 
     def held_totals(self) -> tuple[int, int]:
-        row = self.conn.execute(
-            "SELECT COUNT(*), COALESCE(SUM(size),0) FROM quarantine WHERE pair_id=? AND status='held'", (self.pair_id,)
-        ).fetchone()
-        return int(row[0]), int(row[1])
+        return held_totals(self.conn, self.pair_id)
 
     def _get(self, ids: list[int]) -> list[QItem]:
         if not ids:

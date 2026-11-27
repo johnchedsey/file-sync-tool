@@ -20,6 +20,7 @@ A Windows backup tool similar to SyncToy's "Echo" mode. It keeps a backup folder
 - `src/filesync/` — the engine. It has no Qt imports, so it can run headless from Task Scheduler.
   - `config.py`: folder pairs, stored in `%APPDATA%\FileSync\config.json`. `appdata.py` locates the app-data folder (`FILESYNC_HOME` overrides it; the tests use this).
   - `engine.py`: `preview()`, `preview_all()` (which adds up disk space for pairs on the same drive) and `run()`. The CLI, the scheduled task and the GUI all go through these.
+    `check_folder_change()` (read-only) and `apply_folder_change()` handle editing a synced pair's folders: a backup with the pair's marker keeps the pair ID; any other backup gets a new pair ID and `backup_id = None`, so the next run initialises it. A new source re-records the volume serial.
   - `winfs.py`: ctypes helpers for long paths, attributes, volume info and resolved-path comparisons.
   - `source.py`, `dest.py`: the read-only source gateway and the guarded backup writer.
   - `scanner.py`, `planner.py`, `executor.py`: scan both sides, compare them into a plan (Copy, Update, Move, Quarantine, Attributes), and carry out the plan.
@@ -27,6 +28,7 @@ A Windows backup tool similar to SyncToy's "Echo" mode. It keeps a backup folder
   - `space.py`: destination disk-space estimate and warnings.
   - `safety.py`, `lock.py`, `history.py`: pre-run checks, per-pair locks, and run history (SQLite in `%APPDATA%\FileSync`).
   - `scheduler.py`: creates and removes the Windows scheduled task via `schtasks.exe`.
+  - `power.py`: `keep_awake()` (wrapped around the body of `engine.run`) stops Windows idle sleep during a run via `SetThreadExecutionState`; the request is per thread. `allow_sleep()` lifts it while a GUI job is paused (`worker.Job.report`).
   - `cli.py`: `filesync preview|run|status|quarantine|schedule`.
 - `src/filesync/gui/` — the PySide6 app: main window, preview dialog, quarantine view, history and tray. The engine runs in a `QThread` worker.
 - `tests/` — the pytest suite. `test_gui_smoke.py` runs Qt offscreen. To render screenshots offscreen, set `QT_QPA_FONTDIR=C:\Windows\Fonts`, otherwise text draws as boxes.

@@ -10,7 +10,8 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 
 from . import config as config_mod
-from . import history, safety, space, winfs
+from . import history, power, safety, space, winfs
+from . import quarantine as quarantine_mod
 from .config import AppConfig, FolderPair
 from .dest import DestWriter
 from .executor import Progress, RunResult, execute
@@ -27,7 +28,7 @@ CATEGORY_LABELS = {
     "folders_remove": "folder removals",
 }
 from .quarantine import QuarantineStore
-from .scanner import MARKER_FILE, FileEntry
+from .scanner import MARKER_FILE, FileEntry, ScanResult
 from .source import SourceReader
 
 
@@ -42,6 +43,7 @@ class PreviewResult:
     quarantine_held: tuple[int, int] = (0, 0)
     last_access: str = ""
     space_need: space.SpaceNeed | None = None
+    backup_created: bool = False  # the backup folder doesn't exist yet; the first sync creates it
 
     @property
     def blocking(self) -> bool:
@@ -81,6 +83,122 @@ def init_pair(pair: FolderPair, cfg: AppConfig) -> None:
     config_mod.save(cfg)
 
 
+@dataclass
+class FolderChange:
+    """What changing a pair's source or backup folder means. ``check_folder_change`` builds
+    it by reading only; ``apply_folder_change`` updates the pair in memory. No file on
+    either drive is touched; the caller saves the config."""
+
+    source: str
+    backup: str
+    source_changed: bool
+    backup_changed: bool
+    initialised: bool  # the pair has synced before (it has a backup marker)
+    old_backup: str = ""
+    source_volume: winfs.VolumeInfo | None = None  # the new source's drive
+    other_source_drive: bool = False  # the new source is not on the drive recorded for this pair
+    same_backup: bool = True  # the new backup folder holds this pair's marker (e.g. a new drive letter)
+    backup_exists: bool = True
+    held_files: int = 0  # quarantine held in the old backup that FileSync would stop listing
+    held_bytes: int = 0
+
+    @property
+    def changed(self) -> bool:
+        return self.source_changed or self.backup_changed
+
+    @property
+    def new_backup(self) -> bool:
+        """The pair starts a new backup: a fresh pair ID and marker, written on the next sync."""
+        return self.initialised and self.backup_changed and not self.same_backup
+
+    def notes(self) -> list[str]:
+        out: list[str] = []
+        if self.source_changed and self.other_source_drive:
+            label = f" ({self.source_volume.label})" if self.source_volume and self.source_volume.label else ""
+            out.append(f"The new source is on a different drive{label}. From now on FileSync expects this drive "
+                       "and stops if a different one appears under that letter.")
+        if self.backup_changed:
+            if not self.initialised:
+                pass
+            elif self.same_backup:
+                out.append("The new backup folder is this pair's existing backup (it has the pair's marker file), "
+                           "for example under a new drive letter. The quarantine and run history carry over.")
+            else:
+                out.append("The new backup folder isn't this pair's existing backup, so the pair starts a new backup "
+                           "there: the first sync copies everything. Earlier runs stay in the History tab.")
+                if self.held_files:
+                    out.append(f"{self.held_files:,} files ({space.fmt_bytes(self.held_bytes)}) are held in quarantine in "
+                               f"the old backup. They stay in {os.path.join(self.old_backup, '_SyncTrash')}, but FileSync "
+                               "won't list them any more. To review or delete them first, cancel and use the Quarantine tab.")
+            if not self.backup_exists:
+                out.append("The new backup folder doesn't exist yet. The first sync creates it.")
+        if self.source_changed and self.initialised and not self.new_backup:
+            out.append("The next sync compares the new source with the existing backup. Backup files that aren't in "
+                       "the new source go to quarantine, so preview before syncing.")
+        out.append("Nothing is copied, moved or deleted now.")
+        return out
+
+
+def _same_path(a: str, b: str) -> bool:
+    return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+
+
+def check_folder_change(pair: FolderPair, source: str, backup: str, cfg: AppConfig,
+                        conn: sqlite3.Connection) -> FolderChange:
+    """Work out what pointing ``pair`` at new folders means. Reads only: the new source's
+    volume, the marker in the new backup folder and the quarantine records.
+
+    Raises SafetyError if the folders overlap each other or another pair's folders.
+    """
+    source, backup = os.path.abspath(source), os.path.abspath(backup)
+    others = [p for p in cfg.pairs if p is not pair and p.id != pair.id]
+    candidate = FolderPair(name=pair.name, source=source, backup=backup, id=pair.id)
+    safety.check_pair_against_all(candidate, others)
+    ch = FolderChange(
+        source=source, backup=backup,
+        source_changed=not _same_path(source, pair.source),
+        backup_changed=not _same_path(backup, pair.backup),
+        initialised=pair.backup_id is not None,
+        old_backup=pair.backup,
+    )
+    if ch.source_changed:
+        ch.source_volume = SourceReader(source).volume()
+        ch.other_source_drive = (
+            pair.source_volume_serial is not None
+            and ch.source_volume is not None
+            and ch.source_volume.serial != pair.source_volume_serial
+        )
+    if ch.backup_changed:
+        ch.backup_exists = os.path.isdir(winfs.long_path(backup))
+        if ch.initialised:
+            marker = None
+            if ch.backup_exists:
+                writer = DestWriter(backup, [*(os.path.abspath(p.source) for p in others), source])
+                try:
+                    marker = writer.read_bytes(MARKER_FILE)
+                except OSError as e:
+                    raise safety.SafetyError("backup_unreadable", f"Backup folder can't be read: {e}") from None
+            ch.same_backup = marker is not None and marker.decode(errors="replace").strip() == pair.backup_id
+            if not ch.same_backup:
+                ch.held_files, ch.held_bytes = quarantine_mod.held_totals(conn, pair.id)
+    return ch
+
+
+def apply_folder_change(pair: FolderPair, change: FolderChange) -> None:
+    """Point ``pair`` at the new folders (in memory; the caller saves the config)."""
+    pair.source, pair.backup = change.source, change.backup
+    if change.source_changed:
+        # Recorded from the new source's drive; never a file on the source.
+        vol = change.source_volume
+        pair.source_volume_serial = vol.serial if vol else None
+        pair.source_volume_label = vol.label if vol else None
+    if change.new_backup:
+        # A different backup: a new identity, so its runs, quarantine and lock are separate
+        # from the old backup's. The next run writes the marker (see init_pair).
+        pair.id = uuid.uuid4().hex[:12]
+        pair.backup_id = None
+
+
 def _hashers(pair: FolderPair, reader: SourceReader, backup_reader: SourceReader):
     def src_hash(e: FileEntry) -> str | None:
         try:
@@ -112,9 +230,12 @@ def preview(pair: FolderPair, cfg: AppConfig, conn: sqlite3.Connection, *, check
         reader, writer = _open(pair, cfg)
         safety.check_source(reader, pair)
         safety.check_backup(writer, pair)
+        pr.backup_created = safety.backup_to_be_created(writer, pair)
         backup_reader = SourceReader(pair.backup)  # read-only view of the backup
         src_scan = reader.scan(pair.scan_options(for_source=True))
-        dst_scan = backup_reader.scan(pair.scan_options(for_source=False))
+        # A backup folder that doesn't exist yet is planned as empty; nothing is created here.
+        dst_scan = (ScanResult(root=os.path.abspath(pair.backup)) if pr.backup_created
+                    else backup_reader.scan(pair.scan_options(for_source=False)))
     except safety.SafetyError as e:
         pr.error = e
         return pr
@@ -253,7 +374,8 @@ def run(
         return RunOutcome(run_id, status, msg, pr, res, summary)
 
     try:
-        with PairLock(pair.id):
+        # The PC may not go to sleep by itself mid-sync (released on return, error or pause).
+        with PairLock(pair.id), power.keep_awake():
             if pair.backup_id is None:
                 try:
                     reader, writer = _open(pair, cfg)

@@ -11,6 +11,20 @@ Each version is tagged in git as `vX.Y.Z`. See "Releasing" in [CLAUDE.md](CLAUDE
 
 ## [Unreleased]
 
+### Added
+- **The PC no longer goes to sleep by itself during a sync.** This applies to scheduled, CLI and GUI syncs. The display can still turn off, and closing the lid or choosing Sleep still puts the PC to sleep. While a sync is paused, or between the stages of a staged sync, the PC can sleep as usual.
+- You can now change the **source and backup folders** of a pair that has already synced, in **Edit folder pair**. Before anything is saved, FileSync checks the new folders and explains what the change means:
+  - A backup folder that holds this pair's marker file (for example the same drive under a new letter) is recognised as the same backup, so the quarantine and run history carry over.
+  - A different backup folder starts a new backup: the first sync copies everything. Files still held in quarantine in the old backup stay in its `_SyncTrash` and are no longer listed; the confirmation says how many.
+  - A new source on a different drive becomes the drive FileSync expects from now on.
+  - Nothing is copied, moved or deleted when you save. FileSync offers a preview of the next sync straight away, and a paused sync of that pair is dropped.
+- **Preview** works for a new pair, or a pair moved to a new backup, whose backup folder doesn't exist yet. The preview plans it as an empty backup and says the sync will create the folder; previewing still creates nothing. A pair that has synced before still stops with "Backup folder not found" if its folder is missing, and so does any pair whose backup drive isn't connected.
+
+### Fixed
+- **Browse…** in **Edit folder pair** did nothing for a pair that had already synced.
+- If **Edit folder pair** refused a change (for example a backup inside a source) and you then pressed Cancel, the refused name and folders stayed in memory and could be saved later.
+- A pair's backup folder may no longer be the same as, or nested inside, another pair's backup. Each pair's sync would quarantine the other pair's files.
+
 ## [0.3.0] - 2026-11-27
 
 ### Added

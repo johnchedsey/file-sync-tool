@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import os
 
 from PySide6.QtWidgets import (
@@ -9,7 +10,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit, QPushButton, QWidget,
 )
 
-from .. import safety
+from .. import db, engine, safety
 from ..config import AppConfig, FolderPair
 
 
@@ -18,19 +19,15 @@ class PairDialog(QDialog):
         super().__init__(parent)
         self.cfg = cfg
         self.pair = pair
+        #: Set on OK when an existing pair now points at different folders.
+        self.folder_change: engine.FolderChange | None = None
         self.setWindowTitle("Edit folder pair" if pair else "Add folder pair")
         self.resize(640, 380)
         form = QFormLayout(self)
         self.name = QLineEdit(pair.name if pair else "")
         form.addRow("Name:", self.name)
-        self.source = self._path_row(form, "Source (main drive):", pair.source if pair else "")
-        self.backup = self._path_row(form, "Backup:", pair.backup if pair else "")
-        if pair and pair.backup_id:
-            # Changing folders of an initialised pair would break the drive-identity checks.
-            self.source.setReadOnly(True)
-            self.backup.setReadOnly(True)
-            self.source.setToolTip("Remove and re-add the pair to change folders.")
-            self.backup.setToolTip("Remove and re-add the pair to change folders.")
+        self.source, self._source_browse = self._path_row(form, "Source (main drive):", pair.source if pair else "")
+        self.backup, self._backup_browse = self._path_row(form, "Backup:", pair.backup if pair else "")
         self.excludes = QPlainTextEdit("\n".join(pair.extra_excludes) if pair else "")
         self.excludes.setPlaceholderText("Extra exclude patterns, one per line (e.g. *.lrdata or Cache\\*)")
         self.excludes.setMaximumHeight(90)
@@ -49,7 +46,7 @@ class PairDialog(QDialog):
         bb.rejected.connect(self.reject)
         form.addRow(bb)
 
-    def _path_row(self, form: QFormLayout, label: str, value: str) -> QLineEdit:
+    def _path_row(self, form: QFormLayout, label: str, value: str) -> tuple[QLineEdit, QPushButton]:
         w = QWidget()
         h = QHBoxLayout(w)
         h.setContentsMargins(0, 0, 0, 0)
@@ -59,16 +56,24 @@ class PairDialog(QDialog):
         b.clicked.connect(lambda: self._browse(edit))
         h.addWidget(b)
         form.addRow(label, w)
-        return edit
+        return edit, b
 
     def _browse(self, edit: QLineEdit) -> None:
-        if edit.isReadOnly():
-            return
         d = QFileDialog.getExistingDirectory(self, "Choose folder", edit.text() or os.path.expanduser("~"))
         if d:
             edit.setText(os.path.normpath(d))
 
+    def _confirm_folder_change(self, change: engine.FolderChange) -> bool:
+        what = " and ".join(x for x, on in (("source", change.source_changed), ("backup", change.backup_changed)) if on)
+        box = QMessageBox(QMessageBox.Icon.Question, "Change folders", f"Change the {what} folder of this pair?", parent=self)
+        box.setInformativeText("".join(f"<p>{html.escape(n)}</p>" for n in change.notes()))
+        box.setStandardButtons(QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel)
+        box.button(QMessageBox.StandardButton.Ok).setText("Change folders")
+        box.setDefaultButton(QMessageBox.StandardButton.Cancel)
+        return box.exec() == QMessageBox.StandardButton.Ok
+
     def _accept(self) -> None:
+        # Validate everything before touching self.pair, so Cancel after a refusal leaves it as it was.
         name = self.name.text().strip()
         src, dst = self.source.text().strip(), self.backup.text().strip()
         if not name or not src or not dst:
@@ -80,13 +85,29 @@ class PairDialog(QDialog):
         if not os.path.isdir(src):
             QMessageBox.warning(self, "Source", f"Source folder not found:\n{src}")
             return
-        candidate = self.pair or FolderPair(name=name, source=src, backup=dst)
-        candidate.name, candidate.source, candidate.backup = name, os.path.abspath(src), os.path.abspath(dst)
+        src, dst = os.path.abspath(src), os.path.abspath(dst)
+        change = None
         try:
-            safety.check_pair_against_all(candidate, [p for p in self.cfg.pairs if p is not self.pair])
+            if self.pair is None:
+                candidate = FolderPair(name=name, source=src, backup=dst)
+                safety.check_pair_against_all(candidate, self.cfg.pairs)
+            else:
+                candidate = self.pair
+                conn = db.connect()
+                try:
+                    change = engine.check_folder_change(self.pair, src, dst, self.cfg, conn)
+                finally:
+                    conn.close()
         except safety.SafetyError as e:
             QMessageBox.warning(self, "Not allowed", e.message)
             return
+        if change is not None and change.changed:
+            # A pair that never synced has nothing to carry over, so there is nothing to confirm.
+            if change.initialised and not self._confirm_folder_change(change):
+                return
+            engine.apply_folder_change(candidate, change)
+            self.folder_change = change
+        candidate.name = name
         candidate.extra_excludes = [x.strip() for x in self.excludes.toPlainText().splitlines() if x.strip()]
         candidate.skip_hidden_system = self.skip_hidden.isChecked()
         candidate.verify = self.verify.isChecked()

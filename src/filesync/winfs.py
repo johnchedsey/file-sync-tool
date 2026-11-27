@@ -77,6 +77,18 @@ def is_within(child: str, parent: str) -> bool:
         return False
 
 
+def existing_ancestor(path: str) -> str | None:
+    """The nearest folder at or above ``path`` that exists, or None when there is none
+    (the drive or share isn't there) or the nearest existing item is a file."""
+    p = os.path.abspath(path)
+    while not os.path.exists(long_path(p)):
+        parent = os.path.dirname(p)
+        if parent == p:
+            return None
+        p = parent
+    return p if os.path.isdir(long_path(p)) else None
+
+
 def rel_key(rel: str) -> str:
     """Case-insensitive key for a relative path (Windows semantics)."""
     return os.path.normcase(rel)

@@ -189,9 +189,34 @@ class MainWindow(QMainWindow):
 
     def edit_pair(self) -> None:
         p = self._selected_pair()
-        if p and PairDialog(self.cfg, p, self).exec():
-            config_mod.save(self.cfg)
-            self.refresh()
+        if not p:
+            return
+        old_name = p.name
+        dlg = PairDialog(self.cfg, p, self)
+        if not dlg.exec():
+            return
+        config_mod.save(self.cfg)
+        if dlg.folder_change is not None:
+            self._forget_paused_pair(old_name)
+        self.refresh()
+        ch = dlg.folder_change
+        if ch is not None and ch.initialised and QMessageBox.question(
+            self, "FileSync", "Preview the next sync for this pair now?"
+        ) == QMessageBox.StandardButton.Yes:
+            self._preview([p])
+
+    def _forget_paused_pair(self, name: str) -> None:
+        """A paused sync of a pair whose folders changed would resume against the new folders;
+        drop it. Nothing is lost: the next sync does whatever is still needed."""
+        pj = paused_job.load()
+        if pj is None or name not in pj.pairs:
+            return
+        pj.pairs = [n for n in pj.pairs if n != name]
+        if pj.pairs:
+            paused_job.save(pj)
+        else:
+            paused_job.clear()
+        self._show_paused_record()
 
     def remove_pair(self) -> None:
         p = self._selected_pair()
