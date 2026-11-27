@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
@@ -45,7 +45,9 @@ class Tray(QSystemTrayIcon):
 
     def show_window(self) -> None:
         self.window.refresh()
-        self.window.showNormal()
+        # un-minimize without dropping a maximized state restored from the last session
+        self.window.setWindowState(self.window.windowState() & ~Qt.WindowState.WindowMinimized)
+        self.window.show()
         self.window.raise_()
         self.window.activateWindow()
 

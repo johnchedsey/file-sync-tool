@@ -4,10 +4,13 @@ from __future__ import annotations
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor
-from PySide6.QtWidgets import QHBoxLayout, QHeaderView, QPushButton, QTableWidget, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QHBoxLayout, QPushButton, QTableWidget, QVBoxLayout, QWidget
 
 from .. import db, history
+from . import ui_state
 from .common import fmt_bytes, item, open_in_explorer, text_color
+
+MESSAGE_WIDTH = 420  # starting width cap for long run messages
 
 COLS = ["Started", "Pair", "Trigger", "Status", "Message", "Copied", "Updated", "Moved", "Quarantined", "Written", "Version"]
 
@@ -18,7 +21,7 @@ class HistoryView(QWidget):
         lay = QVBoxLayout(self)
         self.table = QTableWidget(0, len(COLS))
         self.table.setHorizontalHeaderLabels(COLS)
-        self.table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        ui_state.draggable(self.table.horizontalHeader())
         self.table.verticalHeader().hide()
         self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.table.doubleClicked.connect(lambda _: self._open_log())
@@ -33,7 +36,12 @@ class HistoryView(QWidget):
         row.addStretch()
         lay.addLayout(row)
         self.records: list[history.RunRecord] = []
+        self._layout_set = ui_state.restore_header(self.table.horizontalHeader(), "history")
         self.refresh()
+
+    def save_layout(self) -> None:
+        if self._layout_set:  # not before the columns were first sized to real data
+            ui_state.save_header(self.table.horizontalHeader(), "history")
 
     def refresh(self) -> None:
         conn = db.connect()
@@ -55,8 +63,11 @@ class HistoryView(QWidget):
                 if c == 3:
                     it.setForeground(QColor(text_color(rec.status, self)))
                 self.table.setItem(r, c, it)
-        self.table.resizeColumnsToContents()
-        self.table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        if not self._layout_set and self.records:
+            # size the columns to the data once; after that the user's widths are kept
+            self.table.resizeColumnsToContents()
+            self.table.setColumnWidth(4, min(self.table.columnWidth(4), MESSAGE_WIDTH))
+            self._layout_set = True
 
     def _open_log(self) -> None:
         rows = self.table.selectionModel().selectedRows()

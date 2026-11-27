@@ -13,6 +13,7 @@ import shutil
 from PySide6.QtWidgets import QDialog, QHBoxLayout, QLabel, QPushButton, QVBoxLayout
 
 from ..config import FolderPair
+from . import ui_state
 from .common import fmt_bytes, text_color
 from .quarantine_view import QuarantineView
 
@@ -65,7 +66,13 @@ class ReviewDialog(QDialog):
         self.continue_btn.setVisible(has_write_stage)
         btns.addWidget(self.continue_btn)
         lay.addLayout(btns)
+        ui_state.restore_geometry(self, "review")
         self._update_space()
+
+    def done(self, result: int) -> None:
+        ui_state.save_geometry(self, "review")
+        self.view.save_layout()
+        super().done(result)
 
     def _free(self) -> int:
         try:

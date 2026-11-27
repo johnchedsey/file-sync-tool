@@ -21,13 +21,14 @@ import os
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QDialog, QFileDialog, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox,
+    QCheckBox, QComboBox, QDialog, QFileDialog, QHBoxLayout, QLabel, QLineEdit, QMessageBox,
     QPushButton, QSplitter, QTableWidget, QVBoxLayout, QWidget,
 )
 
 from ..engine import PreviewResult
 from ..planner import Plan
 from ..safety import SafetyError, ensure_outside_sources
+from . import ui_state
 from .common import LEVEL_COLORS, fmt_bytes, item, text_color
 
 # (key, label, approvable)
@@ -174,10 +175,10 @@ class PreviewDialog(QDialog):
         bl.addWidget(self.batch_box, 1)
         lay.addWidget(self.batch_bar)
 
-        split = QSplitter(Qt.Orientation.Vertical)
+        self.split = split = QSplitter(Qt.Orientation.Vertical)
         self.summary = QTableWidget(0, 3)
         self.summary.setHorizontalHeaderLabels(["Change", "Count", "Size"])
-        self.summary.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        ui_state.draggable(self.summary.horizontalHeader(), {0: 560, 1: 100})
         self.summary.verticalHeader().hide()
         self.summary.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.summary.setSelectionMode(QTableWidget.SelectionMode.MultiSelection)  # click toggles a row
@@ -206,7 +207,7 @@ class PreviewDialog(QDialog):
         dl.addWidget(self.detail_title)
         self.detail = QTableWidget(0, 5)
         self.detail.setHorizontalHeaderLabels(["Step", "Action", "Path", "Size", "Details"])
-        self.detail.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        ui_state.draggable(self.detail.horizontalHeader(), {2: 460, 3: 90})
         self.detail.horizontalHeader().setSortIndicator(-1, Qt.SortOrder.AscendingOrder)  # keep run order until a header is clicked
         self.detail.verticalHeader().hide()
         self.detail.setSortingEnabled(True)
@@ -217,6 +218,11 @@ class PreviewDialog(QDialog):
         split.addWidget(detail)
         split.setSizes([360, 340])
         lay.addWidget(split, 1)
+        ui_state.restore_geometry(self, "preview")
+        ui_state.restore_splitter(split, "preview")
+        ui_state.restore_header(self.summary.horizontalHeader(), "preview/summary")
+        self._detail_layout_set = ui_state.restore_header(self.detail.horizontalHeader(), "preview/detail")
+        self.detail.horizontalHeader().setSortIndicator(-1, Qt.SortOrder.AscendingOrder)  # always open in run order
 
         self.selection_label = QLabel()
         self.selection_label.setWordWrap(True)
@@ -242,6 +248,13 @@ class PreviewDialog(QDialog):
         btns.addWidget(close)
         lay.addLayout(btns)
         self._show(results[0])
+
+    def done(self, result: int) -> None:
+        ui_state.save_geometry(self, "preview")
+        ui_state.save_splitter(self.split, "preview")
+        ui_state.save_header(self.summary.horizontalHeader(), "preview/summary")
+        ui_state.save_header(self.detail.horizontalHeader(), "preview/detail")
+        super().done(result)
 
     # ------------------------------------------------------------------ display
     def _show(self, pr: PreviewResult) -> None:
@@ -438,8 +451,9 @@ class PreviewDialog(QDialog):
             self.detail.setItem(i, 3, item(fmt_bytes(size) if size else "", size, align_right=True))
             self.detail.setItem(i, 4, item(details))
         self.detail.setSortingEnabled(True)
-        self.detail.resizeColumnToContents(0)
-        self.detail.resizeColumnToContents(1)
+        if not self._detail_layout_set:
+            self.detail.resizeColumnToContents(0)
+            self.detail.resizeColumnToContents(1)
         if len(rows) > MAX_ROWS:
             self.cap_label.setText(f"Showing the first {MAX_ROWS:,} of {len(rows):,}. Use the filter, "
                                    "or Export CSV for the full list.")

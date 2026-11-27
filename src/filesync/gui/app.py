@@ -24,6 +24,7 @@ def main() -> int:
     from .tray import Tray
 
     window = MainWindow()
+    app.aboutToQuit.connect(window.save_layout)  # "Quit" from the tray doesn't close the window first
     tray = None
     if QSystemTrayIcon.isSystemTrayAvailable():
         tray = Tray(window)

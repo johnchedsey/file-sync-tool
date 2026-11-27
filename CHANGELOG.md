@@ -15,6 +15,8 @@ Each version is tagged in git as `vX.Y.Z`. See "Releasing" in [CLAUDE.md](CLAUDE
 - The preview has a **Quarantine list** view showing every file that will go to quarantine: files deleted from the source and old versions of updated files. It's the default view whenever anything will be quarantined.
 - An **All changes** view lists every file in the order the sync handles it.
 - The preview's file list has **Step** and **Action** columns, for example "Move to quarantine", "Copy to backup", "Replace with newer version". Quarantine actions are highlighted.
+- FileSync remembers the size and position of the main window, the preview and the review window, along with column widths and divider positions, between sessions. They're stored in `gui.ini` in the app-data folder.
+- Every table column can now be resized by dragging. Before, path and message columns stretched to fill the window and couldn't be dragged; now the last column fills the leftover width.
 
 ### Changed
 - "I have reviewed the quarantine list" shows how many files the list contains, and stays disabled until the list has been shown.

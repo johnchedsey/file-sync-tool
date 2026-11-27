@@ -5,7 +5,7 @@ from __future__ import annotations
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
-    QHBoxLayout, QHeaderView, QLabel, QMainWindow, QMessageBox, QProgressBar, QPushButton, QTableWidget,
+    QHBoxLayout, QLabel, QMainWindow, QMessageBox, QProgressBar, QPushButton, QTableWidget,
     QTabWidget, QVBoxLayout, QWidget,
 )
 
@@ -27,6 +27,7 @@ from .preview_dialog import PreviewDialog
 from .quarantine_view import QuarantineView
 from .settings_view import SettingsView
 from .worker import Job
+from . import ui_state
 
 COLS = ["Name", "Source", "Backup", "Last sync", "Status", "Quarantine"]
 
@@ -67,8 +68,7 @@ class MainWindow(QMainWindow):
         self.table.verticalHeader().hide()
         self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
-        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        ui_state.draggable(self.table.horizontalHeader(), {1: 240, 2: 240, 3: 140, 4: 260})
         self.table.doubleClicked.connect(lambda _: self.edit_pair())
         lay.addWidget(self.table)
 
@@ -108,7 +108,16 @@ class MainWindow(QMainWindow):
         self.settings = SettingsView()
         self.tabs.addTab(self.settings, "Schedule && settings")
         self.tabs.currentChanged.connect(self._tab_changed)
+        ui_state.restore_geometry(self, "main")
+        self._pairs_layout_restored = ui_state.restore_header(self.table.horizontalHeader(), "main/pairs")
         self.refresh()
+
+    def save_layout(self) -> None:
+        """Remember the window size and position and the column widths of every tab."""
+        ui_state.save_geometry(self, "main")
+        ui_state.save_header(self.table.horizontalHeader(), "main/pairs")
+        self.quarantine.save_layout()
+        self.history.save_layout()
 
     # ----------------------------------------------------------------- pairs
     def _tab_changed(self, idx: int) -> None:
@@ -142,7 +151,8 @@ class MainWindow(QMainWindow):
                     self.table.setItem(r, c, cell)
         finally:
             conn.close()
-        self.table.resizeColumnToContents(0)
+        if not self._pairs_layout_restored:
+            self.table.resizeColumnToContents(0)
 
     def _selected_pair(self):
         rows = self.table.selectionModel().selectedRows()
@@ -353,6 +363,7 @@ class MainWindow(QMainWindow):
     keep_in_tray = False  # set by app.py when a tray icon exists
 
     def closeEvent(self, event) -> None:  # noqa: N802 - Qt API
+        self.save_layout()
         if self.keep_in_tray:
             event.ignore()  # closing the window keeps the tray app running
             self.hide()

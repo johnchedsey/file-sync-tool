@@ -7,7 +7,7 @@ import os
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QFileDialog, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox, QPushButton,
+    QCheckBox, QComboBox, QFileDialog, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton,
     QSplitter, QTableWidget, QVBoxLayout, QWidget,
 )
 
@@ -17,6 +17,7 @@ from ..dest import DestWriter
 from ..planner import Q_DELETED, Q_REPLACED
 from ..quarantine import QItem, QuarantineStore
 from ..source import SourceReader
+from . import ui_state
 from .common import fmt_bytes, item, open_in_explorer
 
 IMAGE_EXT = {".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp", ".tif", ".tiff"}
@@ -34,6 +35,7 @@ class QuarantineView(QWidget):
         self.items: list[QItem] = []
         self.fixed_pair = pair_id
         self.run_ids = run_ids
+        self.layout_key = "quarantine" if run_ids is None else "review/quarantine"
 
         lay = QVBoxLayout(self)
         top = QHBoxLayout()
@@ -63,10 +65,10 @@ class QuarantineView(QWidget):
         self.totals = QLabel()
         lay.addWidget(self.totals)
 
-        split = QSplitter(Qt.Orientation.Horizontal)
+        self.split = split = QSplitter(Qt.Orientation.Horizontal)
         self.table = QTableWidget(0, len(COLS))
         self.table.setHorizontalHeaderLabels(COLS)
-        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        ui_state.draggable(self.table.horizontalHeader(), {0: 340, 1: 130, 2: 90, 3: 140, 4: 50})
         self.table.verticalHeader().hide()
         self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QTableWidget.SelectionMode.ExtendedSelection)
@@ -80,6 +82,8 @@ class QuarantineView(QWidget):
         self.preview.setWordWrap(True)
         split.addWidget(self.preview)
         split.setSizes([800, 300])
+        ui_state.restore_splitter(split, self.layout_key)
+        ui_state.restore_header(self.table.horizontalHeader(), self.layout_key)
         lay.addWidget(split, 1)
 
         btns = QHBoxLayout()
@@ -108,6 +112,10 @@ class QuarantineView(QWidget):
         note.setStyleSheet("color: gray")
         lay.addWidget(note)
         self.reload_pairs()
+
+    def save_layout(self) -> None:
+        ui_state.save_splitter(self.split, self.layout_key)
+        ui_state.save_header(self.table.horizontalHeader(), self.layout_key)
 
     # ------------------------------------------------------------------
     def reload_pairs(self) -> None:

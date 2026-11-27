@@ -271,3 +271,74 @@ def test_preview_says_when_list_is_capped(qapp, env, monkeypatch):
         pr = engine.preview(env.pair, env.cfg, env.conn)
     dlg = pd.PreviewDialog([pr], [env.src])
     assert dlg.detail.rowCount() == 3 and "first 3 of 5" in dlg.cap_label.text()
+
+
+def test_window_and_column_layout_is_remembered(qapp, env):
+    """Window geometry, column widths and splitters survive closing and reopening the app."""
+    from filesync import appdata
+    from filesync.gui import ui_state
+    from filesync.gui.main_window import MainWindow
+    from filesync.gui.preview_dialog import PreviewDialog
+
+    env.s("a.jpg", b"A")
+    env.run()
+
+    w = MainWindow()
+    w.resize(640, 420)
+    w.move(40, 30)
+    w.table.setColumnWidth(0, 211)
+    w.history.table.setColumnWidth(0, 177)
+    w.quarantine.table.setColumnWidth(2, 133)
+    w.close()  # hides to the tray or closes: both save
+    assert os.path.exists(appdata.path("gui.ini"))
+
+    w2 = MainWindow()
+    assert (w2.width(), w2.height()) == (640, 420)
+    assert w2.table.columnWidth(0) == 211  # not re-sized to contents on refresh
+    w2.history.refresh()
+    assert w2.history.table.columnWidth(0) == 177
+    assert w2.quarantine.table.columnWidth(2) == 133
+    w2.close()
+
+    with env.source_unchanged():
+        results = [engine.preview(config_mod.load().pairs[0], config_mod.load(), env.conn)]
+    dlg = PreviewDialog(results, [env.src])
+    dlg.resize(620, 520)
+    dlg.detail.setColumnWidth(0, 99)
+    dlg.split.setSizes([100, 400])
+    sizes = dlg.split.sizes()
+    dlg.reject()
+    dlg2 = PreviewDialog(results, [env.src])
+    assert (dlg2.width(), dlg2.height()) == (620, 520)
+    assert dlg2.detail.columnWidth(0) == 99  # not re-sized to contents when filled
+    assert dlg2.split.sizes() == sizes
+    assert dlg2.detail.horizontalHeader().sortIndicatorSection() == -1  # still opens in run order
+    dlg2.reject()
+
+    # a table whose columns changed ignores the old layout instead of misapplying it
+    t = QtWidgets.QTableWidget(0, 2)
+    t.setHorizontalHeaderLabels(["Name", "Other"])
+    assert not ui_state.restore_header(t.horizontalHeader(), "main/pairs")
+
+
+def test_every_column_is_draggable(qapp, env):
+    """No column is locked to a fixed or stretched width; only the last one fills the leftover space."""
+    from PySide6.QtWidgets import QHeaderView
+
+    from filesync.gui.main_window import MainWindow
+    from filesync.gui.preview_dialog import PreviewDialog
+
+    env.s("a.jpg", b"A")
+    env.run()
+    w = MainWindow()
+    with env.source_unchanged():
+        results = [engine.preview(config_mod.load().pairs[0], config_mod.load(), env.conn)]
+    dlg = PreviewDialog(results, [env.src])
+    for table in (w.table, w.history.table, w.quarantine.table, dlg.summary, dlg.detail):
+        h = table.horizontalHeader()
+        assert h.stretchLastSection()
+        for col in range(h.count()):
+            assert h.sectionResizeMode(col) == QHeaderView.ResizeMode.Interactive
+    dlg.reject()
+    w.keep_in_tray = False
+    w.close()
