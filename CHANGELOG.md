@@ -11,6 +11,8 @@ Each version is tagged in git as `vX.Y.Z`. See "Releasing" in [CLAUDE.md](CLAUDE
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-11-27
+
 ### Added
 - **Pause and resume** a running sync. A **Pause** button next to Cancel stops the sync after the current file and turns into **Resume**. While paused, no file is open or half-written.
   - If FileSync closes while a sync is running or paused (tray **Quit**, closing the window when there's no tray icon, or Windows signing out), the sync stops after the current file and is saved as paused. The run is recorded with the new status `paused`.
