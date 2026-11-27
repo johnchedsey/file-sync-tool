@@ -12,6 +12,11 @@ Each version is tagged in git as `vX.Y.Z`. See "Releasing" in [CLAUDE.md](CLAUDE
 ## [Unreleased]
 
 ### Added
+- **Pause and resume** a running sync. A **Pause** button next to Cancel stops the sync after the current file and turns into **Resume**. While paused, no file is open or half-written.
+  - If FileSync closes while a sync is running or paused (tray **Quit**, closing the window when there's no tray icon, or Windows signing out), the sync stops after the current file and is saved as paused. The run is recorded with the new status `paused`.
+  - The next time FileSync opens, it shows the paused sync with **Resume** and **Discard** buttons, and a tray notification.
+  - A plain "Sync now" or "Sync all" picks up where it stopped. A sync you approved in a preview resumes by opening a fresh preview with the same choices preselected, because files may have changed while FileSync was closed.
+  - A paused sync is dropped automatically once another run finishes that pair, for example the nightly scheduled task.
 - The preview has a **Quarantine list** view showing every file that will go to quarantine: files deleted from the source and old versions of updated files. It's the default view whenever anything will be quarantined.
 - An **All changes** view lists every file in the order the sync handles it.
 - The preview's file list has **Step** and **Action** columns, for example "Move to quarantine", "Copy to backup", "Replace with newer version". Quarantine actions are highlighted.
@@ -24,6 +29,8 @@ Each version is tagged in git as `vX.Y.Z`. See "Releasing" in [CLAUDE.md](CLAUDE
 
 ### Fixed
 - The preview's file list silently stopped at 20,000 rows. It now says how many are shown and points to the filter or CSV export.
+- If some quarantined files can't be permanently deleted (in use by another program, access denied, drive disconnected), the rest are still deleted. A window lists each failed file with the reason, and has **Show in folder** and **Open quarantine folder** buttons to look into it in Explorer. The failed files stay in quarantine and stay selected, ready to delete again. Before, one such file stopped the delete with no message, and files already deleted could still show as held. `filesync quarantine delete` lists the failures and exits with code 1.
+- The Quarantine column on the Folder pairs tab didn't update after deleting quarantined files until the next sync. It now updates right away, and whenever you switch back to the tab.
 
 ## [0.2.0] - 2026-11-26
 

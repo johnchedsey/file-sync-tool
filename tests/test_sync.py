@@ -86,8 +86,8 @@ def test_quarantine_delete_and_export(env, tmp_path):
         written = st.export([items["a.jpg"].id], str(tmp_path / "recovered"), [env.src])
     assert open(written[0], "rb").read() == b"A"
 
-    n, size = st.delete([items["b.jpg"].id])
-    assert (n, size) == (1, 1)
+    res = st.delete([items["b.jpg"].id])
+    assert (res.count, res.bytes, res.failures) == (1, 1, [])
     assert not os.path.exists(os.path.join(env.dst, items["b.jpg"].quarantine_rel))
     assert [i.original_rel for i in st.items()] == ["a.jpg"]
 

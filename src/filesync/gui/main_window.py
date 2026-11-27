@@ -5,7 +5,7 @@ from __future__ import annotations
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
-    QHBoxLayout, QLabel, QMainWindow, QMessageBox, QProgressBar, QPushButton, QTableWidget,
+    QApplication, QHBoxLayout, QLabel, QMainWindow, QMessageBox, QProgressBar, QPushButton, QTableWidget,
     QTabWidget, QVBoxLayout, QWidget,
 )
 
@@ -27,7 +27,7 @@ from .preview_dialog import PreviewDialog
 from .quarantine_view import QuarantineView
 from .settings_view import SettingsView
 from .worker import Job
-from . import ui_state
+from . import paused_job, ui_state
 
 COLS = ["Name", "Source", "Backup", "Last sync", "Status", "Quarantine"]
 
@@ -49,6 +49,7 @@ class SyncSession:
 class MainWindow(QMainWindow):
     run_finished = Signal(object)  # RunOutcome, for the tray
     busy_changed = Signal(bool)
+    paused_changed = Signal(bool)  # a running sync paused / resumed, for the tray
 
     def __init__(self):
         super().__init__()
@@ -57,6 +58,8 @@ class MainWindow(QMainWindow):
         self.resize(1100, 680)
         self.cfg = config_mod.load()
         self.job: Job | None = None
+        self.paused_record: paused_job.PausedJob | None = None  # a sync paused when the app last closed
+        self._quitting = False
 
         self.tabs = QTabWidget()
         self.setCentralWidget(self.tabs)
@@ -88,6 +91,11 @@ class MainWindow(QMainWindow):
             row.addWidget(b)
             self.buttons.append(b)
         row.addStretch()
+        self.pause_btn = QPushButton("Pause")
+        self.pause_btn.setToolTip("Pause after the current file. You can resume later, even after closing FileSync.")
+        self.pause_btn.clicked.connect(self.toggle_pause)
+        self.pause_btn.hide()
+        row.addWidget(self.pause_btn)
         self.cancel_btn = QPushButton("Cancel")
         self.cancel_btn.clicked.connect(self.cancel_job)
         self.cancel_btn.hide()
@@ -100,8 +108,10 @@ class MainWindow(QMainWindow):
         self.status.setWordWrap(True)
         lay.addWidget(self.status)
         self.tabs.addTab(pairs, "Folder pairs")
+        self.pairs_tab = pairs
 
         self.quarantine = QuarantineView()
+        self.quarantine.changed.connect(self.refresh)  # keep the Quarantine column current
         self.tabs.addTab(self.quarantine, "Quarantine")
         self.history = HistoryView()
         self.tabs.addTab(self.history, "History")
@@ -122,7 +132,9 @@ class MainWindow(QMainWindow):
     # ----------------------------------------------------------------- pairs
     def _tab_changed(self, idx: int) -> None:
         w = self.tabs.widget(idx)
-        if w is self.quarantine:
+        if w is self.pairs_tab:
+            self.refresh()
+        elif w is self.quarantine:
             self.quarantine.reload_pairs()
         elif w is self.history:
             self.history.refresh()
@@ -153,6 +165,8 @@ class MainWindow(QMainWindow):
             conn.close()
         if not self._pairs_layout_restored:
             self.table.resizeColumnToContents(0)
+        if self.job is None:
+            self._show_paused_record()
 
     def _selected_pair(self):
         rows = self.table.selectionModel().selectedRows()
@@ -189,15 +203,23 @@ class MainWindow(QMainWindow):
             self.refresh()
 
     # ---------------------------------------------------------------- jobs
-    def _start(self, fn, on_done, text: str) -> None:
+    def _start(self, fn, on_done, text: str, meta: dict | None = None) -> None:
+        """Run ``fn`` on a worker thread. ``meta`` marks a sync job, which can be paused and,
+        if FileSync closes meanwhile, resumed next time (see paused_job)."""
         if self.job is not None:
             QMessageBox.information(self, "FileSync", "Another operation is still running.")
             return
-        self.job = Job(fn, self)
+        self.job = Job(fn, self, meta)
         self.job.progress.connect(self._on_progress)
+        self.job.paused.connect(self._on_paused)
         self.job.finished_with.connect(lambda res: self._job_done(res, on_done))
         for b in self.buttons:
             b.setEnabled(False)
+        self.pause_btn.setText("Pause")
+        self.pause_btn.setEnabled(True)
+        self.pause_btn.setVisible(meta is not None)
+        self.cancel_btn.setText("Cancel")
+        self.cancel_btn.setToolTip("Stop after the current file. Files already copied stay in the backup.")
         self.cancel_btn.show()
         self.progress.setRange(0, 0)
         self.progress.show()
@@ -208,15 +230,52 @@ class MainWindow(QMainWindow):
     def _on_progress(self, msg: str, done: int, total: int) -> None:
         self.progress.setRange(0, max(total, 1))
         self.progress.setValue(done)
-        self.status.setText(f"{done:,}/{total:,}  {msg}")
+        pausing = "Pausing after the current file…  " if self.job and self.job.pause_requested else ""
+        self.status.setText(f"{pausing}{done:,}/{total:,}  {msg}")
+
+    def _on_paused(self, paused: bool) -> None:
+        if self.job is None or self.job.cancel.is_set():
+            return
+        if paused:
+            msg, step, total = self.job.last
+            done = max(step - 1, 0)
+            self.pause_btn.setText("Resume")
+            self.pause_btn.setEnabled(True)
+            self.progress.setValue(done)
+            self.status.setText(f"Paused after {done:,} of {total:,} changes. Next: {msg}. "
+                                "Click Resume to continue, or Cancel to stop here. If you quit FileSync now, "
+                                "you can resume next time.")
+        else:
+            self.pause_btn.setText("Pause")
+            self.pause_btn.setEnabled(True)
+        self.paused_changed.emit(paused)
+
+    def toggle_pause(self) -> None:
+        if self.job is not None:
+            if self.job.pause_requested:
+                self.job.resume()
+                self.status.setText("Resuming…")
+            else:
+                self.job.request_pause()
+                self.pause_btn.setText("Pausing…")
+                self.pause_btn.setEnabled(False)
+                self.status.setText("Pausing after the current file…")
+        elif self.paused_record is not None:
+            self.resume_paused()
 
     def _job_done(self, res, on_done) -> None:
-        self.job = None
+        job, self.job = self.job, None
         for b in self.buttons:
             b.setEnabled(True)
+        self.pause_btn.hide()
         self.cancel_btn.hide()
         self.progress.hide()
         self.busy_changed.emit(False)
+        if self._quitting:
+            self._record_pause(job)
+            self.save_layout()
+            QApplication.instance().quit()
+            return
         if isinstance(res, Exception):
             self.status.setText(f"Error: {res}")
             QMessageBox.critical(self, "FileSync", f"Unexpected error:\n{res}")
@@ -226,8 +285,104 @@ class MainWindow(QMainWindow):
 
     def cancel_job(self) -> None:
         if self.job:
-            self.job.cancel.set()
+            self.job.stop()
             self.status.setText("Cancelling after the current file…")
+        elif self.paused_record is not None:
+            self.discard_paused()
+
+    # ------------------------------------------------------- paused across restarts
+    def _record_pause(self, job: Job | None) -> None:
+        """After a sync job stopped because FileSync is closing: remember what's left to do."""
+        if job is None or job.meta is None:
+            return
+        meta = job.meta
+        left = [n for n in meta["targets"] if n not in meta["finished"]]
+        if not left:
+            return
+        outs = job.result if isinstance(job.result, list) else []
+        paused = next((o for o in outs if o.status == history.PAUSED), None)
+        res = paused.result if paused else None
+        conn = db.connect()
+        try:
+            newest = history.recent(conn, 1)
+        finally:
+            conn.close()
+        paused_job.save(paused_job.PausedJob(
+            kind=meta["kind"], pairs=left, phase=meta["phase"], only=meta["only"], trigger=meta["trigger"],
+            done=res.steps_done if res else 0, total=res.steps_total if res else 0,
+            after_run_id=newest[0].id if newest else 0,
+        ))
+
+    def _show_paused_record(self) -> None:
+        conn = db.connect()
+        try:
+            self.paused_record = paused_job.still_needed(paused_job.load(), self.cfg, conn)
+        finally:
+            conn.close()
+        pj = self.paused_record
+        if pj is None:
+            if self.cancel_btn.text() == "Discard":  # the record was finished elsewhere
+                self.pause_btn.hide()
+                self.cancel_btn.hide()
+                self.progress.hide()
+            return
+        self.pause_btn.setText("Resume")
+        self.pause_btn.setEnabled(True)
+        self.pause_btn.show()
+        self.cancel_btn.setText("Discard")
+        self.cancel_btn.setToolTip("Forget the paused sync. Nothing is undone: files already copied stay in the backup.")
+        self.cancel_btn.show()
+        if pj.total:
+            self.progress.setRange(0, pj.total)
+            self.progress.setValue(pj.done)
+            self.progress.show()
+        how = ("Resume opens a fresh preview with the same choices, because files may have changed while "
+               "FileSync was closed." if pj.kind == paused_job.STAGED else "Resume picks up where it stopped.")
+        self.status.setText(f"<b>Paused:</b> {pj.describe()}. {how} Discard forgets it.")
+
+    def resume_paused(self) -> None:
+        pj = self.paused_record
+        if pj is None:
+            return
+        cfg = config_mod.load()
+        names = [n for n in pj.pairs if any(p.name == n for p in cfg.pairs)]
+        if not names:
+            self.discard_paused()
+            return
+        if pj.kind == paused_job.STAGED:
+            self._preview([cfg.get(names[0])], preselect=pj.only)
+        else:
+            # The record stays until a run finishes these pairs, so a resume that stops
+            # (drive unplugged, paused again) can be retried.
+            self._run(names, trigger=pj.trigger, only=pj.only, phase=pj.phase, text="Resuming the paused sync…")
+
+    def discard_paused(self) -> None:
+        paused_job.clear()
+        self.paused_record = None
+        self.pause_btn.hide()
+        self.cancel_btn.hide()
+        self.progress.hide()
+        self.status.setText("Paused sync discarded. Nothing was undone: files already copied stay in the backup.")
+
+    def request_quit(self) -> None:
+        """Quit FileSync. A running sync stops after the current file and is kept as paused."""
+        if self.job is None:
+            self.save_layout()
+            QApplication.instance().quit()
+            return
+        self._quitting = True
+        self.job.stop(pausing=self.job.meta is not None)
+        self.status.setText("Closing: stopping after the current file…")
+
+    def shutdown(self) -> None:
+        """Last step before the process exits, including Windows sign-out or shutdown."""
+        self.save_layout()
+        job = self.job
+        if job is not None and job.isRunning():
+            job.stop(pausing=job.meta is not None)
+            job.wait()  # the current file finishes; nothing is left half-written
+            self._record_pause(job)
+            self.job = None
 
     def preview_selected(self) -> None:
         p = self._selected_pair()
@@ -331,18 +486,28 @@ class MainWindow(QMainWindow):
         cfg = config_mod.load()
         targets = [p.name for p in cfg.pairs if p.enabled] if names is None else names
         only_set = set(only) if only else None
+        # What to resume if FileSync closes mid-run. A run approved in a preview resumes
+        # through a fresh preview; a plain "Sync now" / "Sync all" resumes directly.
+        approved = expected_summary is not None or quarantine_rels is not None
+        meta = {
+            "kind": paused_job.STAGED if approved else paused_job.SYNC, "targets": list(targets),
+            "finished": [], "phase": phase, "only": sorted(only_set) if only_set else None, "trigger": trigger,
+        }
 
         def fn(conn, job):
             outs = []
             for n in targets:
                 if job.cancel.is_set():
                     break
-                outs.append(engine.run(cfg.get(n), cfg, conn, trigger=trigger, allow_mass_delete=allow_mass,
-                                       expected_summary=expected_summary, only=only_set, phase=phase,
-                                       quarantine_rels=quarantine_rels, progress=job.report, cancel=job.cancel))
+                out = engine.run(cfg.get(n), cfg, conn, trigger=trigger, allow_mass_delete=allow_mass,
+                                 expected_summary=expected_summary, only=only_set, phase=phase,
+                                 quarantine_rels=quarantine_rels, progress=job.report, cancel=job.cancel)
+                outs.append(out)
+                if out.status != history.PAUSED:
+                    meta["finished"].append(n)
             return outs
 
-        self._start(fn, on_done or self._run_done, text)
+        self._start(fn, on_done or self._run_done, text, meta=meta)
 
     def _run_done(self, outs) -> None:
         lines = [f"{o.preview.pair.name}: {o.status} — {o.message}" for o in outs]
@@ -367,8 +532,16 @@ class MainWindow(QMainWindow):
         if self.keep_in_tray:
             event.ignore()  # closing the window keeps the tray app running
             self.hide()
+        elif self._quitting:
+            event.ignore()  # already closing once the current file is done
         elif self.job is not None:
-            QMessageBox.information(self, "FileSync", "Wait for the current operation to finish, or cancel it first.")
             event.ignore()
+            if self.job.meta is None:
+                QMessageBox.information(self, "FileSync", "Wait for the current operation to finish, or cancel it first.")
+            elif QMessageBox.question(
+                self, "FileSync", "A sync is running. Pause it and close FileSync?\n\n"
+                "It stops after the current file. Next time you open FileSync, click Resume to continue.",
+            ) == QMessageBox.StandardButton.Yes:
+                self.request_quit()
         else:
             event.accept()

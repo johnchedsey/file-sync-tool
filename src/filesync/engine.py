@@ -197,6 +197,19 @@ def _outcome_message(phase, partial, effective, quarantine_rels, plan, pr, res, 
     return status, what
 
 
+class StopSignal(threading.Event):
+    """A cancel event that also says why the run stops. ``stop(pausing=True)`` ends the run
+    between files with status ``paused`` (the GUI closing mid-sync) instead of ``aborted``."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.pausing = False
+
+    def stop(self, pausing: bool = False) -> None:
+        self.pausing = pausing
+        self.set()
+
+
 def run(
     pair: FolderPair,
     cfg: AppConfig,
@@ -287,9 +300,11 @@ def run(
             store = QuarantineStore(conn, pair.id, writer)
             res = execute(plan, reader, writer, store, run_id, log, progress, cancel)
             if cfg.settings.auto_purge_days:
-                n, b = store.purge_older_than(cfg.settings.auto_purge_days)
-                if n:
-                    log.info("auto-purge: deleted %d quarantined files (%d bytes)", n, b)
+                purged = store.purge_older_than(cfg.settings.auto_purge_days)
+                if purged.count:
+                    log.info("auto-purge: deleted %d quarantined files (%d bytes)", purged.count, purged.bytes)
+                for f in purged.failures:
+                    log.warning("auto-purge: could not delete %s (kept in quarantine): %s", f.path, f.reason)
             summary.update(
                 done=res.done,
                 skipped=len(res.skipped) + len(pr.plan.skipped),
@@ -298,6 +313,11 @@ def run(
                 quarantine_held=store.held_totals(),
             )
             if res.cancelled:
+                if getattr(cancel, "pausing", False):
+                    summary["paused_at_step"] = res.steps_done
+                    msg = (f"Paused after {res.steps_done:,} of {res.steps_total:,} changes. "
+                           "Open FileSync and click Resume to continue.")
+                    return done(history.PAUSED, msg, pr, res, summary)
                 return done(history.ABORTED, "Cancelled by user.", pr, res, summary)
             status, msg = _outcome_message(phase, partial, effective, quarantine_rels, plan, pr, res, space_report)
             return done(status, msg, pr, res, summary)

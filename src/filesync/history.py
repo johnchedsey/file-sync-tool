@@ -16,6 +16,7 @@ ERRORS = "errors"
 ABORTED = "aborted"
 NEEDS_REVIEW = "needs_review"
 RUNNING = "running"
+PAUSED = "paused"  # stopped between files when the app closed during a sync; the GUI can resume it
 
 
 def _now() -> str:

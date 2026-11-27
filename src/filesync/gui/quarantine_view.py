@@ -19,13 +19,14 @@ from ..quarantine import QItem, QuarantineStore
 from ..source import SourceReader
 from . import ui_state
 from .common import fmt_bytes, item, open_in_explorer
+from .delete_failed_dialog import DeleteFailedDialog
 
 IMAGE_EXT = {".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp", ".tif", ".tiff"}
 COLS = ["Original path", "Reason", "Size", "Quarantined", "Run", "Still in source?"]
 
 
 class QuarantineView(QWidget):
-    changed = Signal()  # emitted after files are permanently deleted
+    changed = Signal()  # emitted after a delete attempt, so quarantine counts elsewhere can refresh
 
     def __init__(self, parent=None, pair_id: str | None = None, run_ids: list[int] | None = None):
         """``pair_id`` fixes the folder pair. ``run_ids`` shows only those runs' files
@@ -193,6 +194,15 @@ class QuarantineView(QWidget):
         rows = {i.row() for i in self.table.selectionModel().selectedRows() if not self.table.isRowHidden(i.row())}
         return [by_id[self.table.item(r, 0).data(Qt.ItemDataRole.UserRole)] for r in sorted(rows)]
 
+    def select_ids(self, ids: set[int]) -> None:
+        self.table.clearSelection()
+        mode = self.table.selectionMode()
+        self.table.setSelectionMode(QTableWidget.SelectionMode.MultiSelection)
+        for r in range(self.table.rowCount()):
+            if self.table.item(r, 0).data(Qt.ItemDataRole.UserRole) in ids and not self.table.isRowHidden(r):
+                self.table.selectRow(r)
+        self.table.setSelectionMode(mode)
+
     def _qpath(self, it: QItem) -> str:
         p = self._pair()
         return os.path.join(p.backup, it.quarantine_rel)
@@ -254,9 +264,22 @@ class QuarantineView(QWidget):
             return
         conn = db.connect()
         try:
-            n, b = self._store(conn).delete([i.id for i in sel])
+            res = self._store(conn).delete([i.id for i in sel])
+        except Exception as e:  # noqa: BLE001 - anything unexpected must still be shown, not lost
+            QMessageBox.critical(
+                self, "Delete failed",
+                f"Deleting stopped because of an unexpected error:\n{e}\n\n"
+                "Files deleted before the error are recorded; the rest are still in quarantine.",
+            )
+            res = None
         finally:
             conn.close()
-        QMessageBox.information(self, "Deleted", f"Deleted {n:,} files ({fmt_bytes(b)}).")
         self.refresh()
         self.changed.emit()
+        if res is None:
+            return
+        if res.failures:
+            self.select_ids({f.item.id for f in res.failures})  # ready to retry once the problem is fixed
+            DeleteFailedDialog(res, self._pair().backup, self).exec()
+        else:
+            QMessageBox.information(self, "Deleted", f"Deleted {res.count:,} files ({fmt_bytes(res.bytes)}).")

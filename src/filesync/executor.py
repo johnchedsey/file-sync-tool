@@ -28,6 +28,8 @@ class RunResult:
     failed: list[tuple[str, str]] = field(default_factory=list)  # (rel, error)
     kept_dirs: list[str] = field(default_factory=list)  # folders not removed because they were not empty
     cancelled: bool = False
+    steps_done: int = 0  # changes handled before a cancel or pause
+    steps_total: int = 0
 
 
 def _read_failure_reason(e: BaseException) -> str:
@@ -53,10 +55,14 @@ def execute(
     res = RunResult()
     total = len(plan.quarantines) + len(plan.moves) + len(plan.updates) + len(plan.rmdirs) + len(plan.mkdirs) + len(plan.copies) + len(plan.attrs)
     step = 0
+    res.steps_total = total
 
     def tick(msg: str) -> bool:
+        """Called before each change. The progress callback may block here while the
+        user has paused the run: nothing is open or half-written at this point."""
         nonlocal step
         step += 1
+        res.steps_done = step - 1
         if progress:
             progress(msg, step, total)
         if cancel is not None and cancel.is_set():
@@ -177,6 +183,7 @@ def execute(
             res.failed.append((a.entry.rel, str(e)))
             log.error("attributes failed %s: %s", a.entry.rel, e)
 
+    res.steps_done = total
     store.flush_manifest()
     for rel, reason in [(s.rel, s.reason) for s in plan.skipped]:
         log.warning("SKIPPED (source) %s: %s", rel, reason)

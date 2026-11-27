@@ -12,10 +12,10 @@ import datetime as dt
 import json
 import os
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from . import winfs
-from .dest import DestWriter
+from .dest import DestWriter, PathGuardError
 from .scanner import TRASH_DIR, FileEntry
 from .source import SourceReader
 
@@ -38,6 +38,42 @@ class QItem:
     @classmethod
     def from_row(cls, r: sqlite3.Row) -> QItem:
         return cls(*(r[k] for k in cls.__dataclass_fields__))
+
+
+@dataclass(frozen=True)
+class DeleteFailure:
+    """A quarantined file that could not be deleted. It stays held in quarantine."""
+    item: QItem
+    path: str  # full path of the file in _SyncTrash, for display and Explorer
+    reason: str  # plain-language explanation
+
+
+@dataclass
+class DeleteResult:
+    count: int = 0  # files deleted (or already gone)
+    bytes: int = 0
+    failures: list[DeleteFailure] = field(default_factory=list)
+
+
+def describe_delete_error(exc: Exception) -> str:
+    """Explain why a quarantined file couldn't be deleted, and what to try."""
+    if isinstance(exc, PathGuardError):
+        return ("FileSync refused to delete it: its path leads outside the backup folder "
+                "(possibly through a junction or link). Check the folder in Explorer.")
+    code = winfs.winerror(exc) if isinstance(exc, OSError) else None
+    if isinstance(exc, OSError) and winfs.is_in_use(exc):
+        return ("The file is open in another program (for example a media player, photo viewer, "
+                "antivirus scan or backup/cloud sync). Close that program and try again.")
+    if code == winfs.ERROR_WRITE_PROTECT:
+        return "The backup drive is write-protected."
+    if code in (winfs.ERROR_NOT_READY, winfs.ERROR_DEV_NOT_EXIST, winfs.ERROR_DEVICE_NOT_CONNECTED,
+                winfs.ERROR_BAD_NETPATH):
+        return "The backup drive isn't connected or isn't ready. Reconnect it and try again."
+    if code == winfs.ERROR_ACCESS_DENIED or isinstance(exc, PermissionError):
+        return ("Windows denied access. The file or its folder may have permissions from another PC "
+                "or user account. Check its Security settings in Explorer (right-click > Properties).")
+    text = exc.strerror if isinstance(exc, OSError) and exc.strerror else str(exc)
+    return f"Windows reported: {text}"
 
 
 def _now() -> str:
@@ -103,25 +139,47 @@ class QuarantineStore:
         return [QItem.from_row(r) for r in rows]
 
     # ------------------------------------------------------------ actions
-    def delete(self, ids: list[int]) -> tuple[int, int]:
-        """Permanently delete the given held items. Returns (count, bytes)."""
-        count = size = 0
-        for item in self._get(ids):
-            status = "deleted"
-            if self.writer.exists(item.quarantine_rel):
-                self.writer.delete_file(item.quarantine_rel)
-            else:
-                status = "missing"
-            self._prune_dirs(os.path.dirname(item.quarantine_rel))
-            self.conn.execute("UPDATE quarantine SET status=?, resolved_at=? WHERE id=?", (status, _now(), item.id))
-            count += 1
-            size += item.size
-        self.conn.commit()
-        self._dirty = True
-        self.flush_manifest()
-        return count, size
+    def delete(self, ids: list[int]) -> DeleteResult:
+        """Permanently delete the given held items.
 
-    def purge_older_than(self, days: int) -> tuple[int, int]:
+        A file that can't be deleted (in use, access denied, drive gone…) doesn't stop
+        the others: it stays held and is reported in ``failures``. Every file that was
+        deleted is recorded, even if something unexpected stops the loop part-way.
+        """
+        res = DeleteResult()
+        try:
+            for item in self._get(ids):
+                status = "deleted"
+                try:
+                    if self.writer.exists(item.quarantine_rel):
+                        self.writer.delete_file(item.quarantine_rel)
+                    else:
+                        status = "missing"
+                except FileNotFoundError:
+                    status = "missing"  # gone between the check and the delete
+                except (OSError, PathGuardError) as e:
+                    res.failures.append(DeleteFailure(item, self._display_path(item), describe_delete_error(e)))
+                    continue
+                self.conn.execute("UPDATE quarantine SET status=?, resolved_at=? WHERE id=?", (status, _now(), item.id))
+                res.count += 1
+                res.bytes += item.size
+                self._prune_dirs(os.path.dirname(item.quarantine_rel))
+        finally:
+            self.conn.commit()
+            self._dirty = True
+            try:
+                self.flush_manifest()
+            except (OSError, PathGuardError):
+                pass  # the SQLite manifest is authoritative; the JSON mirror is rewritten on the next change
+        return res
+
+    def _display_path(self, item: QItem) -> str:
+        try:
+            return self.writer.abs_path(item.quarantine_rel)
+        except PathGuardError:
+            return os.path.join(self.writer.root, item.quarantine_rel)
+
+    def purge_older_than(self, days: int) -> DeleteResult:
         cutoff = (dt.datetime.now() - dt.timedelta(days=days)).isoformat(timespec="seconds")
         ids = [
             r[0]

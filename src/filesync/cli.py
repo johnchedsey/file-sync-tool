@@ -203,8 +203,18 @@ def cmd_quarantine(args, cfg, conn) -> int:
             if ans.strip() != "DELETE":
                 print("Cancelled.")
                 return 1
-        n, b = store.delete(ids)
-        print(f"Deleted {n} files ({fmt_bytes(b)}).")
+        res = store.delete(ids)
+        print(f"Deleted {res.count} files ({fmt_bytes(res.bytes)}).")
+        if res.failures:
+            print()
+            print(f"{len(res.failures)} files could not be deleted and are still in quarantine:")
+            for f in res.failures:
+                print(f"  {f.path}")
+                print(f"      {f.reason}")
+            print()
+            print("To look into it, open the folder in Explorer, for example:")
+            print(f'  explorer /select,"{res.failures[0].path}"')
+            return 1
     elif args.q_cmd == "export":
         written = store.export(ids, args.to, cfg.source_roots())
         print(f"Copied {len(written)} files to {args.to}")

@@ -62,6 +62,13 @@ Preview → **Sync** → `engine.run(phase="clear")` → `ReviewDialog` (the fil
 - `expected_summary` is `Plan.signature()`. Only the **file** categories in the current stage are compared, because folder counts legitimately shift between stages.
 - "Sync now", "Sync all", scheduled and CLI runs use `phase="all"`: both stages back to back, no pause, nothing deleted. On the CLI, `run --phase clear|write` lets you review in between by hand.
 
+## Pause and resume (GUI)
+
+- `Job.report` (the progress callback) waits there while the job is paused. The executor's `tick()` calls it before each change, so a pause always falls between files, with nothing open or half-written. Pausing holds the pair lock, so a scheduled run of that pair is refused until the job resumes or stops.
+- `engine.StopSignal.stop(pausing=True)` ends a run with status `history.PAUSED` instead of `ABORTED`. The GUI does this when it quits mid-sync (`MainWindow.request_quit` for tray Quit, `shutdown` on `aboutToQuit`).
+- `gui/paused_job.py` saves what to resume in `paused_job.json` in the app-data folder. A `sync` job ("Sync now"/"Sync all") resumes by running again directly. A `staged` job (approved in a preview) resumes through a **fresh preview** with the same categories preselected, because the run must still match what the user reviewed.
+- The record is dropped on **Discard**, or by `still_needed()` once every pair in it has a later OK or warnings run.
+
 ## Sync semantics
 
 - New in source → copy. Size differs, or modified time differs by more than 2 seconds (FAT/exFAT tolerance) → update. The old backup version is quarantined first. Only attributes differ → attribute update, no recopy.

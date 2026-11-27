@@ -24,12 +24,16 @@ def main() -> int:
     from .tray import Tray
 
     window = MainWindow()
-    app.aboutToQuit.connect(window.save_layout)  # "Quit" from the tray doesn't close the window first
+    # saves the layout and, if a sync is still running (e.g. Windows is shutting down), pauses it for next time
+    app.aboutToQuit.connect(window.shutdown)
     tray = None
     if QSystemTrayIcon.isSystemTrayAvailable():
         tray = Tray(window)
         tray.show()
         window.keep_in_tray = True
+        if window.paused_record is not None:
+            tray.showMessage("FileSync: sync paused", f"{window.paused_record.describe()}. Open FileSync and click "
+                             "Resume to continue.", QSystemTrayIcon.MessageIcon.Information, 10000)
     else:
         app.setQuitOnLastWindowClosed(True)
     if "--minimized" not in sys.argv or tray is None:

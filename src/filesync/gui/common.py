@@ -15,6 +15,7 @@ STATUS_COLORS = {
     "ok": "#2e9d57",
     "warnings": "#d39b16",
     "needs_review": "#d39b16",
+    "paused": "#d39b16",
     "errors": "#c8402f",
     "aborted": "#c8402f",
     "running": "#2f74c8",
@@ -26,7 +27,7 @@ LEVEL_COLORS = {"green": "#2e9d57", "amber": "#d39b16", "red": "#c8402f"}  # ico
 _TEXT_LIGHT_BG = {"green": "#1b6e3a", "amber": "#7a4d00", "red": "#a8241a", "blue": "#1f5fa8", "gray": "#5f6368"}
 _TEXT_DARK_BG = {"green": "#6fd394", "amber": "#ffc857", "red": "#ff8a80", "blue": "#8ab4f8", "gray": "#b0b4ba"}
 _STATUS_TO_TONE = {
-    "ok": "green", "warnings": "amber", "needs_review": "amber", "errors": "red", "aborted": "red",
+    "ok": "green", "warnings": "amber", "needs_review": "amber", "errors": "red", "aborted": "red", "paused": "amber",
     "running": "blue", "idle": "gray", "green": "green", "amber": "amber", "red": "red",
 }
 
@@ -63,6 +64,23 @@ def item(text, sort_value=None, align_right: bool = False) -> QTableWidgetItem:
     if align_right:
         it.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
     return it
+
+
+def reveal_in_explorer(path: str) -> None:
+    """Open Explorer at ``path``: the file selected if it exists, otherwise the nearest
+    folder above it that does (so a file that vanished still lands you somewhere useful)."""
+    path = os.path.normpath(path)
+    if os.path.isfile(path):
+        open_in_explorer(path, select=True)
+        return
+    folder = path
+    while folder and not os.path.isdir(folder):
+        parent = os.path.dirname(folder)
+        if parent == folder:
+            return
+        folder = parent
+    if folder:
+        open_in_explorer(folder)
 
 
 def open_in_explorer(path: str, select: bool = False) -> None:

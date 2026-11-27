@@ -30,6 +30,15 @@ def _assert_inside(p: str) -> None:
         raise PermissionError(f"app-data write outside {h}: {p}")
 
 
+def remove_file(p: str) -> None:
+    """Delete one of FileSync's own state files (never anything outside the app-data folder)."""
+    _assert_inside(p)
+    try:
+        os.remove(p)
+    except FileNotFoundError:
+        pass
+
+
 def atomic_write_text(p: str, text: str) -> None:
     _assert_inside(p)
     os.makedirs(os.path.dirname(p), exist_ok=True)
