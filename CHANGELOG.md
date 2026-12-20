@@ -11,6 +11,8 @@ Each version is tagged in git as `vX.Y.Z`. See "Releasing" in [CLAUDE.md](CLAUDE
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-20
+
 ### Fixed
 - The FileSync window and tray app no longer crash when `config.json` is damaged. At startup, a message says the settings file can't be read, offers **Show file**, and FileSync closes without changing the file. Before, it crashed, and when started at sign-in it simply never appeared. If the file gets damaged while FileSync is open, buttons and menus show the same message, and the tray icon turns red with one notification until the file is fixed.
 
