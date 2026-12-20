@@ -11,6 +11,8 @@ Each version is tagged in git as `vX.Y.Z`. See "Releasing" in [CLAUDE.md](CLAUDE
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-20
+
 ### Added
 - **A sync stops for review when it would replace many backup files.** Many files changing at once is what ransomware looks like, and so is a program that rewrites every file (a tag editor, a photo app writing metadata). If a sync would replace more backup files with new versions than the per-run limit, scheduled, command-line and "Sync now" runs stop with **needs review**, the same way they do for too many deleted files. The limit is the larger of 500 files or 5% of the backup, and never more than half of it. You can change it under **Settings › Safety**. To go ahead, tick "I have reviewed…" in the preview, or run `filesync run <pair> --confirm-mass-update`. Old versions still go to quarantine as before.
 
