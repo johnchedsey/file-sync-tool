@@ -7,8 +7,9 @@ import subprocess
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
-from PySide6.QtWidgets import QTableWidgetItem
+from PySide6.QtWidgets import QMessageBox, QTableWidgetItem
 
+from .. import config as config_mod
 from ..space import fmt_bytes  # noqa: F401  (re-export)
 
 STATUS_COLORS = {
@@ -89,3 +90,14 @@ def open_in_explorer(path: str, select: bool = False) -> None:
         subprocess.Popen(["explorer", "/select,", os.path.normpath(path)])
     else:
         os.startfile(os.path.normpath(path))  # noqa: S606
+
+
+def show_config_error(err: config_mod.ConfigError, closing: bool = False, parent=None) -> None:
+    """Explain that config.json can't be read. FileSync never rewrites it; the user fixes or restores it."""
+    box = QMessageBox(QMessageBox.Icon.Critical, "FileSync", "FileSync can't read its settings file.", parent=parent)
+    box.setInformativeText(str(err) + (" FileSync will close now." if closing else ""))
+    show = box.addButton("Show file", QMessageBox.ButtonRole.ActionRole)
+    box.addButton(QMessageBox.StandardButton.Close if closing else QMessageBox.StandardButton.Ok)
+    box.exec()
+    if box.clickedButton() is show:
+        open_in_explorer(config_mod.config_path(), select=True)

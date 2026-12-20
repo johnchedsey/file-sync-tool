@@ -24,6 +24,7 @@ class Tray(QSystemTrayIcon):
         self.last_seen_run: int | None = None
         self.busy = False
         self.paused = False  # a running sync is paused in this session
+        self.config_error: str | None = None  # config.json can't be read
 
         menu = QMenu()
         self.sync_action = QAction("Sync all now", menu, triggered=lambda: window.sync_all())
@@ -86,7 +87,18 @@ class Tray(QSystemTrayIcon):
 
     def poll(self, initial: bool = False) -> None:
         """Read the latest runs from the history DB (this includes runs started by the scheduler)."""
-        cfg = config_mod.load()
+        try:
+            cfg = config_mod.load()
+        except config_mod.ConfigError as e:
+            # Runs every few seconds: say it once, in the tray, and never rewrite the file.
+            if self.config_error is None:
+                self.showMessage("FileSync: settings file can't be read", str(e),
+                                 QSystemTrayIcon.MessageIcon.Critical, 15000)
+            self.config_error = str(e)
+            self.setIcon(dot_icon(STATUS_COLORS["errors"]))
+            self.setToolTip(f"FileSync {__version__}\nThe settings file can't be read. Open FileSync for details.")
+            return
+        self.config_error = None
         conn = db.connect()
         try:
             history.reconcile_interrupted(conn)  # includes runs started by the scheduler

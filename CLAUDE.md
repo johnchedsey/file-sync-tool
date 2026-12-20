@@ -33,6 +33,7 @@ A Windows backup tool similar to SyncToy's "Echo" mode. It keeps a backup folder
   - `power.py`: `keep_awake()` (wrapped around the body of `engine.run`) stops Windows idle sleep during a run via `SetThreadExecutionState`; the request is per thread. `allow_sleep()` lifts it while a GUI job is paused (`worker.Job.report`).
   - `cli.py`: `filesync preview|run|status|quarantine|schedule`.
 - `src/filesync/gui/` — the PySide6 app: main window, preview dialog, quarantine view, history and tray. The engine runs in a `QThread` worker.
+  A damaged `config.json` (`ConfigError`): `app.main` checks it before building any window and closes with `common.show_config_error`; `app.install_error_hook` shows the same message for handlers that hit it later; `Tray.poll` handles it itself (red icon, one notification). Never rewrite the file.
 - `tests/` — the pytest suite. `test_gui_smoke.py` runs Qt offscreen. To render screenshots offscreen, set `QT_QPA_FONTDIR=C:\Windows\Fonts`, otherwise text draws as boxes.
 
 ## Granular approval

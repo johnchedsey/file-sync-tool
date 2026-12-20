@@ -8,10 +8,36 @@ from PySide6.QtCore import QLockFile
 from PySide6.QtWidgets import QApplication, QMessageBox, QSystemTrayIcon
 
 from .. import appdata
+from .. import config as config_mod
+
+
+def install_error_hook() -> None:
+    """Show a damaged config.json as a message instead of a silent failure. Qt passes an
+    exception raised in a button or menu handler to sys.excepthook; other errors go on to the
+    hook that was there before."""
+    previous = sys.excepthook
+    showing = False
+
+    def hook(exc_type, exc, tb):
+        nonlocal showing
+        if not isinstance(exc, config_mod.ConfigError):
+            previous(exc_type, exc, tb)
+            return
+        if showing:
+            return  # one message at a time
+        from .common import show_config_error
+
+        showing = True
+        try:
+            show_config_error(exc)
+        finally:
+            showing = False
+
+    sys.excepthook = hook
 
 
 def main() -> int:
-    app = QApplication(sys.argv)
+    app = QApplication.instance() or QApplication(sys.argv)
     app.setApplicationName("FileSync")
     app.setQuitOnLastWindowClosed(False)
 
@@ -19,6 +45,16 @@ def main() -> int:
     if not lock.tryLock(100):
         QMessageBox.information(None, "FileSync", "FileSync is already running. Look for its icon in the system tray.")
         return 0
+
+    try:
+        config_mod.load()  # damaged: explain and close rather than crash (or, under pythonw, vanish)
+    except config_mod.ConfigError as e:
+        from .common import show_config_error
+
+        show_config_error(e, closing=True)
+        lock.unlock()
+        return 2
+    install_error_hook()
 
     from .main_window import MainWindow
     from .tray import Tray
