@@ -96,7 +96,20 @@ class QuarantineStore:
         self._dirty = False
 
     # ------------------------------------------------------------ add
+    def _taken(self, qrel: str) -> bool:
+        row = self.conn.execute(
+            "SELECT 1 FROM quarantine WHERE pair_id=? AND quarantine_rel=? AND status IN ('held', 'pending')",
+            (self.pair_id, qrel),
+        ).fetchone()
+        return row is not None or self.writer.exists(qrel)
+
     def add(self, old: FileEntry, reason: str, run_id: int | None) -> str:
+        """Move a backup file into quarantine and record it.
+
+        The row is written first, as ``pending``, then the file is moved, then the row becomes
+        ``held``. If the process dies in between, ``reconcile_pending`` settles the row from
+        what is on disk, so a quarantined file is never left without a record.
+        """
         today = dt.date.today().isoformat()
         qrel = os.path.join(TRASH_DIR, today, f"run-{run_id or 0}", old.rel)
         if not self.writer.exists(TRASH_DIR):
@@ -104,19 +117,74 @@ class QuarantineStore:
             self.writer.set_attrs(TRASH_DIR, winfs.FILE_ATTRIBUTE_HIDDEN)
         n = 2
         base = qrel
-        while self.writer.exists(qrel):
+        while self._taken(qrel):
             stem, ext = os.path.splitext(base)
             qrel = f"{stem} ({n}){ext}"
             n += 1
-        self.writer.move(old.rel, qrel)
-        self.conn.execute(
-            "INSERT INTO quarantine(pair_id, run_id, original_rel, quarantine_rel, reason, size, mtime_ns, quarantined_at)"
-            " VALUES (?,?,?,?,?,?,?,?)",
+        cur = self.conn.execute(
+            "INSERT INTO quarantine(pair_id, run_id, original_rel, quarantine_rel, reason, size, mtime_ns, quarantined_at,"
+            " status) VALUES (?,?,?,?,?,?,?,?,'pending')",
             (self.pair_id, run_id, old.rel, qrel, reason, old.size, old.mtime_ns, _now()),
         )
         self.conn.commit()
+        row_id = int(cur.lastrowid)
+        try:
+            self.writer.move(old.rel, qrel)
+        except Exception:
+            self._settle(row_id, old.rel, qrel)  # normally the file is still in place: the row is dropped
+            raise
+        self.conn.execute("UPDATE quarantine SET status='held' WHERE id=?", (row_id,))
+        self.conn.commit()
         self._dirty = True
         return qrel
+
+    def _settle(self, row_id: int, original_rel: str, quarantine_rel: str) -> str | None:
+        """Decide a ``pending`` row from the files on disk. Returns the new status, ``"dropped"``
+        or None if the backup can't be checked (the row stays pending for next time)."""
+        try:
+            if self.writer.exists(quarantine_rel):
+                status = "held"
+            elif self.writer.exists(original_rel):
+                status = "dropped"  # the move never happened
+            else:
+                status = "missing"
+        except (OSError, PathGuardError):
+            return None
+        if status == "dropped":
+            self.conn.execute("DELETE FROM quarantine WHERE id=?", (row_id,))
+        else:
+            self.conn.execute("UPDATE quarantine SET status=?, resolved_at=? WHERE id=?",
+                              (status, _now() if status == "missing" else None, row_id))
+        self.conn.commit()
+        self._dirty = True
+        return status
+
+    def reconcile_pending(self) -> int:
+        """Settle rows left ``pending`` by a run that died mid-move. Call it while holding the
+        pair lock (no run of the pair is adding at the same time). Returns how many were settled."""
+        rows = self.conn.execute(
+            "SELECT id, original_rel, quarantine_rel FROM quarantine WHERE pair_id=? AND status='pending'",
+            (self.pair_id,),
+        ).fetchall()
+        return sum(1 for r in rows if self._settle(r[0], r[1], r[2]) is not None)
+
+    def undo_add(self, qrel: str) -> None:
+        """Put a file quarantined moments ago back where it was and forget its record.
+
+        Only for rolling back one operation that failed half-way (an update whose new version
+        couldn't be put in place). It is not a "restore": FileSync never restores files.
+        """
+        row = self.conn.execute(
+            "SELECT id, original_rel FROM quarantine WHERE pair_id=? AND quarantine_rel=? AND status='held'",
+            (self.pair_id, qrel),
+        ).fetchone()
+        if row is None:
+            raise KeyError(f"no held quarantine record for {qrel!r}")
+        self.writer.move(qrel, row[1])
+        self.conn.execute("DELETE FROM quarantine WHERE id=?", (row[0],))
+        self.conn.commit()
+        self._dirty = True
+        self._prune_dirs(os.path.dirname(qrel))
 
     # ------------------------------------------------------------ query
     def items(self, status: str = "held", reason: str | None = None, run_id: int | None = None) -> list[QItem]:

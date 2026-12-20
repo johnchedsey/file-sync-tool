@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
+import time
+from collections.abc import Iterator
 
 from . import appdata
 
@@ -49,3 +52,31 @@ class PairLock:
                 return False
         except AlreadyRunning:
             return True
+
+
+@contextlib.contextmanager
+def config_lock(timeout: float = 30.0) -> Iterator[None]:
+    """Serialise config.json reads and writes across FileSync processes (GUI, CLI, the
+    scheduled task) and threads. Each holder opens its own handle, so it also works
+    between threads of one process. Not re-entrant."""
+    path = appdata.path("config.lock")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT)
+    try:
+        deadline = time.monotonic() + timeout
+        while msvcrt is not None:
+            try:
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                break
+            except OSError:
+                if time.monotonic() > deadline:
+                    raise TimeoutError("FileSync's settings file is locked by another FileSync process") from None
+                time.sleep(0.02)
+        try:
+            yield
+        finally:
+            if msvcrt is not None:
+                os.lseek(fd, 0, 0)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    finally:
+        os.close(fd)

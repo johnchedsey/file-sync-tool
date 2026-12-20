@@ -110,17 +110,24 @@ def check_backup(writer: DestWriter, pair: FolderPair) -> None:
         raise SafetyError("backup_identity", f"The backup folder {writer.root} belongs to a different folder pair.")
 
 
-def quarantine_limit(plan: Plan, settings: Settings) -> int:
-    """How many files one run may quarantine without explicit confirmation.
-
-    The limit is the larger of the count setting and the percentage setting, but
-    never more than half the backup (for backups of 10 files or more).
-    """
+def _per_run_limit(plan: Plan, count: int, percent: float) -> int:
+    """The larger of ``count`` and ``percent`` of the backup, but never more than half the
+    backup (for backups of 10 files or more)."""
     total = max(plan.backup_file_count, 1)
-    limit = max(settings.max_delete_count, total * settings.max_delete_percent / 100)
+    limit = max(count, total * percent / 100)
     if total >= 10:
         limit = min(limit, total / 2)
     return max(int(limit), 1)
+
+
+def quarantine_limit(plan: Plan, settings: Settings) -> int:
+    """How many files one run may quarantine without explicit confirmation."""
+    return _per_run_limit(plan, settings.max_delete_count, settings.max_delete_percent)
+
+
+def update_limit(plan: Plan, settings: Settings) -> int:
+    """How many backup files one run may replace with a new version without explicit confirmation."""
+    return _per_run_limit(plan, settings.max_update_count, settings.max_update_percent)
 
 
 def check_mass_delete(plan: Plan, settings: Settings, count: int | None = None) -> str | None:
@@ -130,4 +137,20 @@ def check_mass_delete(plan: Plan, settings: Settings, count: int | None = None) 
     if n > limit:
         return (f"{n:,} files would be quarantined; the limit for one run is {limit:,}. "
                 "Review the list and approve it in batches, or confirm it all at once.")
+    return None
+
+
+def check_mass_update(plan: Plan, settings: Settings, count: int | None = None) -> str | None:
+    """Return a reason if ``count`` updates (default: the whole plan's) exceed the per-run limit.
+
+    Many files changing at once is what ransomware, or a program that rewrites every file
+    (a tag editor, a photo app writing metadata), looks like. The old versions would go to
+    quarantine, but an unattended run shouldn't replace the whole backup without a look.
+    """
+    n = len(plan.updates) if count is None else count
+    limit = update_limit(plan, settings)
+    if n > limit:
+        return (f"{n:,} backup files would be replaced by new versions; the limit for one run is {limit:,}. "
+                "So many changed files can mean ransomware, or a program that rewrote them (a tag editor, "
+                "a photo app). Check the Updated files list, then confirm.")
     return None

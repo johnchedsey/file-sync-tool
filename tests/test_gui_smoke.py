@@ -86,8 +86,8 @@ def test_preview_granular_approval(qapp, env):
     assert dlg.selected_categories() == ["new", "quarantine_deleted"]
     assert dlg.run_btn.isEnabled() and dlg.run_btn.text() == "Sync selected (2 changes)"
     dlg.run_btn.click()
-    pair, summary, allow, only, batch = emitted[0]
-    assert only == ["new", "quarantine_deleted"] and allow is False and batch is None
+    pair, summary, allow, only, batch, allow_update = emitted[0]
+    assert only == ["new", "quarantine_deleted"] and allow is False and batch is None and allow_update is False
 
     # toggling a row off again
     dlg2 = PreviewDialog([pr], [env.src])
@@ -127,7 +127,7 @@ def test_preview_quarantine_batches(qapp, env):
 
     dlg.batch_box.setCurrentIndex(1)
     dlg.run_btn.click()
-    _pair, _summary, allow, only, batch = emitted[0]
+    _pair, _summary, allow, only, batch, _allow_update = emitted[0]
     assert only == ["quarantine_deleted"] and allow is False
     assert batch == {q.old.rel for q in dlg.batches[1]}
 
@@ -413,3 +413,46 @@ def test_pairs_status_text_for_ok_and_warning_runs():
     assert _status_text(warn) == "Warning: 2 source items skipped because they couldn't be read"
 
     assert engine.split_warning("Backup is up to date") == ("Backup is up to date", None)
+
+
+def test_tray_and_window_close_runs_that_never_finished(qapp, env):
+    """A run killed mid-sync (power loss, Task Scheduler's time limit) left a 'running' row.
+    The tray shouldn't show 'running' forever."""
+    from filesync import history
+    from filesync.gui.main_window import MainWindow
+    from filesync.gui.tray import Tray
+
+    env.conn.execute(
+        "INSERT INTO runs(pair_id, pair_name, kind, trigger, started, status) VALUES (?,?,?,?,?,?)",
+        (env.pair.id, env.pair.name, "run", "scheduled", "2026-12-01T02:00:00", history.RUNNING),
+    )
+    env.conn.commit()
+    w = MainWindow()
+    assert history.last_run(env.conn, env.pair.id).status == history.ABORTED
+    assert "Interrupted" in w.table.item(0, 4).text()
+    tray = Tray(w)
+    assert "running" not in tray.toolTip()
+    w.keep_in_tray = False
+    w.close()
+
+
+def test_pair_dialog_rejects_invalid_name_but_keeps_an_existing_one(qapp, env, monkeypatch):
+    from filesync.gui.pair_dialog import PairDialog
+
+    warned = []
+    monkeypatch.setattr(QtWidgets.QMessageBox, "warning", lambda *a: warned.append(a))
+    dlg = PairDialog(config_mod.load())
+    dlg.name.setText("Photos?")
+    dlg.source.setText(env.src)
+    dlg.backup.setText(os.path.join(env.base, "b2"))
+    dlg._accept()
+    assert warned and warned[0][1] == "Name" and "?" in warned[0][2]
+    assert dlg.result() != QtWidgets.QDialog.DialogCode.Accepted
+
+    # a pair saved by an older version with such a name can still be edited without renaming
+    cfg = config_mod.load()
+    cfg.pairs[0].name = "Old?"
+    dlg = PairDialog(cfg, cfg.pairs[0])
+    dlg.verify.setChecked(True)
+    dlg._accept()
+    assert dlg.result() == QtWidgets.QDialog.DialogCode.Accepted

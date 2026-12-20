@@ -8,6 +8,8 @@ set (tests use this).
 from __future__ import annotations
 
 import os
+import time
+import uuid
 
 
 def home() -> str:
@@ -42,7 +44,19 @@ def remove_file(p: str) -> None:
 def atomic_write_text(p: str, text: str) -> None:
     _assert_inside(p)
     os.makedirs(os.path.dirname(p), exist_ok=True)
-    tmp = p + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write(text)
-    os.replace(tmp, p)
+    # A temp name of its own, so two writers never share (and clobber) one temp file.
+    tmp = f"{p}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(text)
+        for delay in (0.05, 0.2, 0.5, None):
+            try:
+                os.replace(tmp, p)
+                break
+            except PermissionError:  # the target is open in another program (e.g. antivirus)
+                if delay is None:
+                    raise
+                time.sleep(delay)
+    finally:
+        if os.path.lexists(tmp):
+            os.remove(tmp)

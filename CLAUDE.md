@@ -9,24 +9,26 @@ A Windows backup tool similar to SyncToy's "Echo" mode. It keeps a backup folder
    - Never pass a source path to any function that writes.
    - Source drive identity uses the volume serial number, stored in config, never a file on the source.
    - `open_read()` opens files with `CreateFileW(GENERIC_READ)`, sharing read, write and delete, so the OS refuses writes through the handle and other programs are never blocked. Keep it that way. Plain `open()` also loses the Windows error code, so "in use" can't be told apart from "access denied".
-2. **All writes go through `src/filesync/dest.py` (DestWriter).** Every operation resolves the real target path (following junctions and symlinks) and must fail if the target is outside the backup root or inside the source root. Never call `os.remove`, `shutil.move`, `os.replace` or similar directly anywhere else. The only exceptions are FileSync's own state in the app-data folder (`appdata.py`, `history.py`, `lock.py`, `scheduler.py`'s task XML, and `gui/ui_state.py`'s `gui.ini` window layout). `tests/test_safety.py::test_no_module_outside_dest_and_appdata_calls_write_apis` enforces this. User-chosen output paths (CSV export, quarantine "copy out") must pass `safety.ensure_outside_sources` or go through a DestWriter.
-3. **Nothing is ever hard-deleted from the backup during a sync.** Deleted and replaced backup files go to `<backup>\_SyncTrash\<YYYY-MM-DD>\...` and are recorded in the quarantine manifest. Permanent deletion happens only through the Quarantine review (GUI or `filesync quarantine delete`) after the user confirms. Auto-purge is opt-in and off by default.
+2. **All writes go through `src/filesync/dest.py` (DestWriter).** Every operation resolves the real target path (following junctions and symlinks) and must fail if the target is outside the backup root or inside the source root. Never call `os.remove`, `shutil.move`, `os.replace` or similar directly anywhere else. The only exceptions are FileSync's own state in the app-data folder (`appdata.py`, `db.py`, `history.py`, `lock.py`, `scheduler.py`'s task XML, and `gui/ui_state.py`'s `gui.ini` window layout). `tests/test_safety.py::test_no_module_outside_dest_and_appdata_calls_write_apis` enforces this with an AST check (os/shutil writes, `open()` for writing, `pathlib`, `os.open`, Win32 file functions, shell commands). User-chosen output paths (CSV export, quarantine "copy out") must go through a DestWriter, or call `safety.ensure_outside_sources` in the same function that opens the file (the test checks the CSV exports for this).
+3. **Nothing is ever hard-deleted from the backup during a sync.** Deleted and replaced backup files go to `<backup>\_SyncTrash\<YYYY-MM-DD>\...` and are recorded in the quarantine manifest. A source file whose place in the backup couldn't be read (a backup folder that failed to list, a cloud-only or linked item) is never copied over it: the planner reports it in `Plan.blocked`. Permanent deletion happens only through the Quarantine review (GUI or `filesync quarantine delete`) after the user confirms. Auto-purge is opt-in and off by default.
 4. **Preview has no side effects.** Planning and previewing must not write to either side.
-5. **An unreadable source item is never treated as deleted.** A file or folder that is locked, access-denied, cloud-only or encrypted is reported as skipped, and its backup copy (or the whole backup subtree) is left untouched.
-6. **Safety guards abort the run rather than guess.** These are: source missing or empty; drive identity mismatch; mass quarantine over the threshold (more than the larger of 500 files or 5%); not enough disk space; source and backup paths that overlap or nest.
+5. **An unreadable source item is never treated as deleted.** A file or folder that is locked, access-denied, cloud-only or encrypted is reported as skipped, and its backup copy (or the whole backup subtree) is left untouched. If listing the source (or backup) **root** fails part-way, the scan raises and the run aborts with `scan_failed`.
+6. **Safety guards abort the run rather than guess.** These are: source missing or empty; drive identity mismatch; mass quarantine over the threshold (more than the larger of 500 files or 5%); mass replace over the threshold (updates: more than the larger of 500 files or 5%, `allow_mass_update` / `--confirm-mass-update`); not enough disk space; source and backup paths that overlap or nest. Both "mass" limits are capped at half the backup.
 
 ## Layout
 
 - `src/filesync/` — the engine. It has no Qt imports, so it can run headless from Task Scheduler.
   - `config.py`: folder pairs, stored in `%APPDATA%\FileSync\config.json`. `appdata.py` locates the app-data folder (`FILESYNC_HOME` overrides it; the tests use this).
+    Change the config with `update_pair(pair_id, **fields)`, `add_pair`, `remove_pair`, `update_settings` or `editing()`: they reload `config.json` and save it under `lock.config_lock`, so changes made meanwhile by another process are kept. `save(cfg)` replaces everything; don't use it to save a config loaded earlier. A damaged file raises `ConfigError` and is never overwritten.
   - `engine.py`: `preview()`, `preview_all()` (which adds up disk space for pairs on the same drive) and `run()`. The CLI, the scheduled task and the GUI all go through these.
     `check_folder_change()` (read-only) and `apply_folder_change()` handle editing a synced pair's folders: a backup with the pair's marker keeps the pair ID; any other backup gets a new pair ID and `backup_id = None`, so the next run initialises it. A new source re-records the volume serial.
   - `winfs.py`: ctypes helpers for long paths, attributes, volume info and resolved-path comparisons.
   - `source.py`, `dest.py`: the read-only source gateway and the guarded backup writer.
   - `scanner.py`, `planner.py`, `executor.py`: scan both sides, compare them into a plan (Copy, Update, Move, Quarantine, Attributes), and carry out the plan.
-  - `quarantine.py`: the quarantine manifest (SQLite, mirrored to `_SyncTrash\manifest.json`), with delete-selected and "copy out" to a folder outside every source. There is no "restore to backup": the next echo run would quarantine the file again, and FileSync never restores into a source.
+  - `quarantine.py`: the quarantine manifest (SQLite, mirrored to `_SyncTrash\manifest.json`), with delete-selected and "copy out" to a folder outside every source. `add()` writes the row as `pending` before moving the file and marks it `held` after; `reconcile_pending()` (run by `engine.run` under the pair lock) settles rows left by a crash. `undo_add()` only rolls back an update whose new version couldn't be put in place. There is no "restore to backup": the next echo run would quarantine the file again, and FileSync never restores into a source.
   - `space.py`: destination disk-space estimate and warnings.
   - `safety.py`, `lock.py`, `history.py`: pre-run checks, per-pair locks, and run history (SQLite in `%APPDATA%\FileSync`).
+    `engine.run` takes the pair lock **before** creating the run row and releases it after finishing it, so a `running` row with a free lock belongs to a process that died. `history.reconcile_interrupted()` (tray poll, main window refresh, `filesync status`) marks those rows aborted. Log file names are sanitised (`history.log_file_name`); new pair names are checked with `config.pair_name_problem`.
   - `scheduler.py`: creates and removes the Windows scheduled task via `schtasks.exe`.
   - `power.py`: `keep_awake()` (wrapped around the body of `engine.run`) stops Windows idle sleep during a run via `SetThreadExecutionState`; the request is per thread. `allow_sleep()` lifts it while a GUI job is paused (`worker.Job.report`).
   - `cli.py`: `filesync preview|run|status|quarantine|schedule`.
@@ -39,9 +41,9 @@ A Windows backup tool similar to SyncToy's "Echo" mode. It keeps a backup folder
 
 Rules:
 - "updated" always includes quarantining the old versions.
-- The mass-removal stop only applies when `quarantine_deleted` is approved.
+- The mass-removal stop only applies when `quarantine_deleted` is approved, and the mass-replace stop only when `updated` is approved. In the GUI, the "reviewed" box approves both; the preview's `run_requested` signal carries both flags, and `SyncSession.allow_update` takes the update approval on to the write step.
 - The space check uses only the approved changes.
-- The full plan must still match the preview (`expected_summary`).
+- The full plan must still match the preview (`expected_summary`). `Plan.signature()` is `[count, bytes, digest]` per category; the digest identifies which files. `planner.signature_matches` compares totals only for an old `[count, bytes]` signature.
 
 **Quarantine batches:** `safety.quarantine_limit()` is the per-run limit: the larger of the count setting and the percentage setting, capped at half the backup. When deleted-from-source files exceed it, `planner.quarantine_batches()` splits them into batches no larger than the limit, in path order, keeping each folder in one batch where possible. `engine.run(quarantine_rels=...)` runs one batch, and needs no confirmation as long as that batch is within the limit.
 
@@ -51,7 +53,7 @@ Batches are interactive only. In the GUI, the preview runs again after each batc
 
 Remove stale `.filesync-tmp` files → **stage 1, "clear"**: quarantine files deleted from the source → moves → remove folders → **stage 2, "write"**: updates → create folders → copy new files → attribute updates.
 
-Stage 1 writes no new data, so all of it finishes before anything is copied. For an update, the new copy is **staged first**. The old version is quarantined only after the source has been read successfully, so a locked source file never costs you the backup copy. That's why updates belong to stage 2.
+Stage 1 writes no new data, so all of it finishes before anything is copied. For an update, the new copy is **staged first**. The old version is quarantined only after the source has been read successfully, so a locked source file never costs you the backup copy. That's why updates belong to stage 2. If the commit then fails, the old version is moved back (`QuarantineStore.undo_add`). `store.flush_manifest()` runs in a `finally`, so a cancel or pause still updates `manifest.json`. Auto-purge runs only after a run that wasn't cancelled, and only for `phase` `all` or `write`.
 
 ## Staged sync (GUI)
 

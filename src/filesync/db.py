@@ -31,7 +31,7 @@ CREATE TABLE IF NOT EXISTS quarantine (
     size INTEGER NOT NULL,
     mtime_ns INTEGER NOT NULL,
     quarantined_at TEXT NOT NULL,
-    status TEXT NOT NULL DEFAULT 'held',  -- held | deleted | missing
+    status TEXT NOT NULL DEFAULT 'held',  -- pending (mid-move) | held | deleted | missing
     resolved_at TEXT
 );
 CREATE INDEX IF NOT EXISTS ix_q_pair ON quarantine(pair_id, status);

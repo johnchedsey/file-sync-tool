@@ -14,6 +14,7 @@ from .config import FolderPair
 from .dest import DestWriter
 from .planner import ACTION_CATEGORIES, quarantine_batches
 from .quarantine import QuarantineStore
+from .scheduler import DAYS
 from .space import fmt_bytes
 
 LABELS = {
@@ -25,6 +26,7 @@ LABELS = {
     "attributes": "Attribute changes only",
     "unchanged": "Unchanged",
     "protected": "Kept (source unreadable)",
+    "blocked": "Not copied (backup unreadable)",
 }
 
 
@@ -53,6 +55,8 @@ def _print_preview(pr: engine.PreviewResult, details: bool) -> None:
             print(f"    - {m}")
     if pr.mass_delete:
         print(f"  NEEDS REVIEW: {pr.mass_delete}")
+    if pr.mass_update:
+        print(f"  NEEDS REVIEW: {pr.mass_update}")
     if pr.backup_created:
         print(f"  The backup folder {pr.pair.backup} doesn't exist yet. The sync creates it.")
     print(f"  NTFS last-access updates: {pr.last_access}")
@@ -72,10 +76,13 @@ def _detail_rows(plan):
         ("Quarantine (deleted from source)", [(q.old.rel, q.old.size) for q in plan.quarantines]),
         ("Attributes", [(a.entry.rel, 0) for a in plan.attrs]),
         ("Skipped (source unreadable)", [(f"{s.rel} [{s.reason}]", 0) for s in plan.skipped]),
+        ("Not copied (backup location unreadable)", [(b.rel, b.size) for b in plan.blocked]),
     ]
 
 
-def _write_csv(results: list[engine.PreviewResult], path: str) -> None:
+def _write_csv(results: list[engine.PreviewResult], path: str, source_roots: list[str]) -> None:
+    """Write the preview's file list. Raises SafetyError if ``path`` is inside a source."""
+    safety.ensure_outside_sources(path, source_roots)
     with open(path, "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
         w.writerow(["pair", "action", "path", "size"])
@@ -88,6 +95,10 @@ def _write_csv(results: list[engine.PreviewResult], path: str) -> None:
 
 def cmd_pair(args, cfg) -> int:
     if args.pair_cmd == "add":
+        problem = config_mod.pair_name_problem(args.name)
+        if problem:
+            print(f"Refused name {args.name!r}: {problem}")
+            return 2
         p = FolderPair(name=args.name, source=os.path.abspath(args.source), backup=os.path.abspath(args.backup),
                        extra_excludes=args.exclude or [], skip_hidden_system=args.skip_hidden, verify=args.verify)
         if any(x.name.lower() == p.name.lower() for x in cfg.pairs):
@@ -95,19 +106,17 @@ def cmd_pair(args, cfg) -> int:
             return 2
         try:
             safety.check_pair_against_all(p, cfg.pairs)
-            cfg.pairs.append(p)
         except safety.SafetyError as e:
             print(f"Refused: {e.message}")
             return 2
-        config_mod.save(cfg)
+        config_mod.add_pair(p)
         print(f"Added pair {p.name!r}. Run `filesync preview {p.name}` to see what the first sync will do.")
     elif args.pair_cmd == "list":
         for p in cfg.pairs:
             print(f"{p.name:<20} {'on ' if p.enabled else 'off'}  {p.source}  ->  {p.backup}")
     elif args.pair_cmd == "remove":
         p = cfg.get(args.name)
-        cfg.pairs.remove(p)
-        config_mod.save(cfg)
+        config_mod.remove_pair(p.id)
         print(f"Removed pair {p.name!r} (no files were touched).")
     return 0
 
@@ -126,11 +135,10 @@ def cmd_preview(args, cfg, conn) -> int:
         _print_preview(pr, args.details)
     if args.csv:
         try:
-            safety.ensure_outside_sources(args.csv, cfg.source_roots())
+            _write_csv(results, args.csv, cfg.source_roots())
         except safety.SafetyError as e:
             print(f"Refused: {e.message}")
             return 2
-        _write_csv(results, args.csv)
         print(f"\nDetails written to {args.csv}")
     return 1 if any(pr.blocking for pr in results) else 0
 
@@ -158,6 +166,7 @@ def cmd_run(args, cfg, conn) -> int:
             expected = pr.plan.signature()
             print(f"{p.name}: quarantine batch 1 of {max(len(batches), 1)} ({len(batch):,} of {len(pr.plan.quarantines):,} files)")
         out = engine.run(p, cfg, conn, trigger=args.trigger, allow_mass_delete=args.confirm_mass_delete,
+                         allow_mass_update=args.confirm_mass_update,
                          only=only, quarantine_rels=batch, expected_summary=expected, phase=args.phase,
                          progress=progress)
         print(f"{p.name}: {out.status.upper()} - {out.message}")
@@ -175,6 +184,7 @@ def cmd_run(args, cfg, conn) -> int:
 
 
 def cmd_status(args, cfg, conn) -> int:
+    history.reconcile_interrupted(conn)
     for p in cfg.pairs:
         last = history.last_run(conn, p.id)
         held = QuarantineStore(conn, p.id, DestWriter(p.backup, cfg.source_roots())).held_totals()
@@ -238,16 +248,27 @@ def cmd_schedule(args, cfg) -> int:
     if args.s_cmd == "set":
         s.kind, s.time, s.day, s.enabled = args.kind, args.time, args.day, True
         scheduler.install(s)
-        config_mod.save(cfg)
+        config_mod.update_settings(schedule=s)
         print(f"Scheduled {s.kind} at {s.time}" + (f" on {s.day}" if s.kind == "weekly" else ""))
     elif args.s_cmd == "remove":
         scheduler.remove()
         s.enabled = False
-        config_mod.save(cfg)
+        config_mod.update_settings(schedule=s)
         print("Schedule removed.")
     else:
         print(scheduler.query() or "No schedule installed.")
     return 0
+
+
+def _hh_mm(text: str) -> str:
+    """argparse type for a 24-hour time: "2:05" -> "02:05"."""
+    try:
+        hh, mm = (int(x) for x in text.split(":"))
+        if 0 <= hh < 24 and 0 <= mm < 60 and len(text.split(":")[1]) == 2:
+            return f"{hh:02d}:{mm:02d}"
+    except ValueError:
+        pass
+    raise argparse.ArgumentTypeError(f"{text!r} isn't a time like 02:00 (24-hour HH:MM)")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -278,6 +299,8 @@ def build_parser() -> argparse.ArgumentParser:
     rn.add_argument("name", nargs="?")
     rn.add_argument("--all", action="store_true")
     rn.add_argument("--confirm-mass-delete", action="store_true", help="allow a run that quarantines more than the threshold")
+    rn.add_argument("--confirm-mass-update", action="store_true",
+                    help="allow a run that replaces more backup files with new versions than the threshold")
     rn.add_argument("--only", help="comma-separated change categories to apply, e.g. new,moved "
                                     "(new, updated, moved, quarantine_deleted, attributes, folders_create, folders_remove)")
     rn.add_argument("--phase", default="all", choices=["all", "clear", "write"],
@@ -310,8 +333,8 @@ def build_parser() -> argparse.ArgumentParser:
     scs = sc.add_subparsers(dest="s_cmd", required=True)
     st = scs.add_parser("set")
     st.add_argument("kind", choices=["daily", "weekly"])
-    st.add_argument("time", help="HH:MM (24h)")
-    st.add_argument("--day", default="SUN", help="MON..SUN for weekly")
+    st.add_argument("time", type=_hh_mm, help="HH:MM (24h)")
+    st.add_argument("--day", default="SUN", type=str.upper, choices=list(DAYS), help="MON..SUN for weekly")
     scs.add_parser("remove")
     scs.add_parser("show")
     return ap
@@ -319,7 +342,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    cfg = config_mod.load()
+    try:
+        cfg = config_mod.load()
+    except config_mod.ConfigError as e:
+        print(e)
+        return 2
     try:
         if args.cmd == "pair":
             return cmd_pair(args, cfg)
@@ -330,8 +357,11 @@ def main(argv: list[str] | None = None) -> int:
             return {"preview": cmd_preview, "run": cmd_run, "status": cmd_status, "quarantine": cmd_quarantine}[args.cmd](args, cfg, conn)
         finally:
             conn.close()
-    except KeyError as e:
-        print(e.args[0] if e.args else e)
+    except config_mod.PairNotFound as e:
+        print(e)
+        return 2
+    except config_mod.ConfigError as e:  # config.json broke while this command ran
+        print(e)
         return 2
 
 

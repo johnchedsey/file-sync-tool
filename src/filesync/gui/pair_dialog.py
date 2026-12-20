@@ -11,7 +11,7 @@ from PySide6.QtWidgets import (
 )
 
 from .. import db, engine, safety
-from ..config import AppConfig, FolderPair
+from ..config import AppConfig, FolderPair, pair_name_problem
 
 
 class PairDialog(QDialog):
@@ -79,6 +79,11 @@ class PairDialog(QDialog):
         if not name or not src or not dst:
             QMessageBox.warning(self, "Missing", "Name, source and backup are required.")
             return
+        # An existing pair keeps a name it already had (older versions didn't check names).
+        problem = pair_name_problem(name) if self.pair is None or name != self.pair.name else None
+        if problem:
+            QMessageBox.warning(self, "Name", problem)
+            return
         if any(p.name.lower() == name.lower() and p is not self.pair for p in self.cfg.pairs):
             QMessageBox.warning(self, "Duplicate", f"A pair named {name!r} already exists.")
             return
@@ -114,3 +119,18 @@ class PairDialog(QDialog):
         candidate.enabled = self.enabled.isChecked()
         self.pair = candidate
         self.accept()
+
+    def changed_fields(self) -> dict:
+        """The fields this dialog decides, to patch into the config on disk by the pair's old id.
+        Drive identity is only included when the folders changed, so a backup ID or volume serial
+        that a scheduled run recorded while the dialog was open is kept."""
+        p = self.pair
+        assert p is not None
+        out = {k: getattr(p, k) for k in ("name", "source", "backup", "extra_excludes", "skip_hidden_system",
+                                          "verify", "enabled")}
+        ch = self.folder_change
+        if ch is not None and ch.source_changed:
+            out.update(source_volume_serial=p.source_volume_serial, source_volume_label=p.source_volume_label)
+        if ch is not None and ch.new_backup:
+            out.update(id=p.id, backup_id=p.backup_id)
+        return out

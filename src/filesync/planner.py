@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 from collections import defaultdict
+import hashlib
 from dataclasses import dataclass, field, replace
 from typing import Callable
 
@@ -73,6 +74,10 @@ class Plan:
     unchanged_bytes: int = 0
     unchanged_dirs: int = 0
     protected: list[FileEntry] = field(default_factory=list)  # backup files kept because the source side was unreadable
+    #: Source files not copied because their place in the backup couldn't be read (a folder that
+    #: failed to list, a cloud-only or linked item). Copying would overwrite whatever is there
+    #: without quarantining it first.
+    blocked: list[FileEntry] = field(default_factory=list)
     skipped: list[Skipped] = field(default_factory=list)  # source items that could not be read
     excluded: int = 0
     stale_temp: list[str] = field(default_factory=list)
@@ -108,8 +113,10 @@ class Plan:
             rmdirs=list(self.rmdirs) if "folders_remove" in categories else [],
         )
 
-    def signature(self, categories=None) -> dict[str, list[int]]:
-        """[count, bytes] for each change category. Used to check that nothing changed since the preview."""
+    def signature(self, categories=None) -> dict[str, list]:
+        """[count, bytes, digest] for each change category. Used to check that nothing changed
+        since the preview: the digest identifies *which* files, so a different set of files with
+        the same totals doesn't pass."""
         sizes = {
             "new": sum(c.entry.size for c in self.copies),
             "updated": sum(u.entry.size for u in self.updates),
@@ -117,7 +124,15 @@ class Plan:
             "quarantine_deleted": sum(q.old.size for q in self.quarantines),
             "attributes": 0, "folders_create": 0, "folders_remove": 0,
         }
-        return {c: [self.category_count(c), sizes[c]] for c in (categories or ACTION_CATEGORIES)}
+        paths = {
+            "new": [c.entry.rel for c in self.copies],
+            "updated": [u.entry.rel for u in self.updates],
+            "moved": [f"{m.old.rel}>{m.entry.rel}" for m in self.moves],
+            "quarantine_deleted": [q.old.rel for q in self.quarantines],
+            "attributes": [a.entry.rel for a in self.attrs],
+            "folders_create": list(self.mkdirs), "folders_remove": list(self.rmdirs),
+        }
+        return {c: [self.category_count(c), sizes[c], _digest(paths[c])] for c in (categories or ACTION_CATEGORIES)}
 
     def write_bytes(self) -> int:
         """Bytes stage 2 writes: new files plus the new versions of updated files."""
@@ -149,6 +164,7 @@ class Plan:
                 "attributes": [len(self.attrs), 0],
                 "unchanged": [self.unchanged_files, self.unchanged_bytes],
                 "protected": [len(self.protected), sum(p.size for p in self.protected)],
+                "blocked": [len(self.blocked), sum(b.size for b in self.blocked)],
             },
             "folders": {
                 "create": len(self.mkdirs),
@@ -158,6 +174,25 @@ class Plan:
             "skipped": dict(by_reason),
             "excluded": self.excluded,
         }
+
+
+def _digest(rels: list[str]) -> str:
+    h = hashlib.blake2b(digest_size=8)
+    for k in sorted(winfs.rel_key(r) for r in rels):
+        h.update(k.encode("utf-8", "surrogatepass") + b"\0")
+    return h.hexdigest()
+
+
+def signature_matches(expected: dict, current: dict, categories) -> bool:
+    """Compare two ``Plan.signature()``s for ``categories``. A signature without digests
+    ([count, bytes], from an older version) is compared on its totals only."""
+    for c in categories:
+        exp, cur = expected.get(c), current.get(c)
+        if exp is None or cur is None or list(exp[:2]) != list(cur[:2]):
+            return False
+        if len(exp) > 2 and exp[2] != cur[2]:
+            return False
+    return True
 
 
 HashFn = Callable[[FileEntry], str | None]
@@ -190,7 +225,10 @@ def build_plan(
     for key, s in src.files.items():
         d = dst.files.get(key)
         if d is None:
-            new.append(s)
+            if dst.is_protected(key):
+                plan.blocked.append(s)  # backup side unreadable: never write over it
+            else:
+                new.append(s)
             continue
         if not _same_content_meta(s, d) or (verify is not None and not verify(s, d)):
             plan.updates.append(Update(s, d))
@@ -240,7 +278,7 @@ def build_plan(
     for key, rel in src.dirs.items():
         if key in dst.dirs:
             plan.unchanged_dirs += 1
-        else:
+        elif not dst.is_protected(key):
             plan.mkdirs.append(rel)
     plan.mkdirs.sort(key=lambda r: r.count(os.sep))
     for key, rel in dst.dirs.items():

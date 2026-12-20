@@ -89,6 +89,7 @@ class Tray(QSystemTrayIcon):
         cfg = config_mod.load()
         conn = db.connect()
         try:
+            history.reconcile_interrupted(conn)  # includes runs started by the scheduler
             runs = history.recent(conn, 50)
             latest_per_pair = {}
             for r in runs:

@@ -137,3 +137,39 @@ def test_long_paths_work(env):
     assert out.status in (history.OK, history.WARNINGS), out.message
     with open(winfs.long_path(os.path.join(env.dst, deep)), "rb") as f:
         assert f.read() == b"deep"
+
+
+def test_open_read_closes_the_handle_if_wrapping_it_fails(tmp_path, monkeypatch):
+    """CreateFileW succeeded but turning the handle into a file object failed: no handle leaks."""
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    from conftest import make, snapshot
+
+    from filesync.source import SourceReader
+
+    src = str(tmp_path / "src")
+    make(src, "a.mp3", b"tune")
+    before = snapshot(src)
+    reader = SourceReader(src)
+
+    def refuse(*a):
+        raise OSError(24, "Too many open files")
+
+    monkeypatch.setattr(msvcrt, "open_osfhandle", refuse)
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.GetCurrentProcess.restype = wintypes.HANDLE
+    k32.GetProcessHandleCount.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+
+    def handles() -> int:
+        n = wintypes.DWORD()
+        assert k32.GetProcessHandleCount(k32.GetCurrentProcess(), ctypes.byref(n))
+        return n.value
+
+    start = handles()
+    for _ in range(50):
+        with pytest.raises(OSError):
+            reader.open_read("a.mp3", retries=0)
+    assert handles() - start < 10  # a leak would add 50
+    assert snapshot(src) == before

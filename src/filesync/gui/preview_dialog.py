@@ -44,6 +44,7 @@ ROWS = [
     ("folders_remove", "Folders to remove (if empty)", True),
     ("unchanged", "Unchanged", False),
     ("protected", "Kept: source location unreadable", False),
+    ("blocked", "Not copied: backup location unreadable", False),
     ("skipped", "Skipped in source (in use, access denied, cloud-only…)", False),
 ]
 LABELS = {k: lbl for k, lbl, _ in ROWS}
@@ -55,7 +56,7 @@ V_ALL = "__all__"  # every change, in the order the sync performs them
 LABELS[V_QUARANTINE] = "Quarantine list"
 LABELS[V_ALL] = "All changes"
 ALL_ORDER = ["quarantine_deleted", "moved", "folders_remove", "updated", "folders_create", "new", "attributes",
-             "protected", "skipped"]
+             "protected", "blocked", "skipped"]
 QUARANTINE_KEYS = {V_QUARANTINE, "quarantine_deleted", "quarantine_replaced"}
 MAX_ROWS = 20000
 
@@ -99,6 +100,8 @@ def detail_rows(plan: Plan, key: str) -> list[tuple[str, str, int, str]]:
         return [("Update attributes", a.entry.rel, 0, f"{a.old_attrs:#x} → {a.entry.attrs:#x}") for a in plan.attrs]
     if key == "protected":
         return [("Keep, no change", p.rel, p.size, "source location couldn't be read") for p in plan.protected]
+    if key == "blocked":
+        return [("Skip, backup kept as it is", b.rel, b.size, "backup location couldn't be read") for b in plan.blocked]
     if key == "skipped":
         return [("Skip", s.rel + ("\\" if s.is_dir else ""), 0, s.reason) for s in plan.skipped]
     if key == "folders_create":
@@ -123,8 +126,8 @@ def view_description(plan: Plan, key: str, shown: int) -> str:
 
 class PreviewDialog(QDialog):
     #: PreviewResult, plan signature, allow mass removal, approved categories (None = everything),
-    #: quarantine batch paths (None = all)
-    run_requested = Signal(object, dict, bool, object, object)
+    #: quarantine batch paths (None = all), allow mass replacement (many updates)
+    run_requested = Signal(object, dict, bool, object, object, bool)
 
     def __init__(self, results: list[PreviewResult], source_roots: list[str], parent=None,
                  preselect: list[str] | None = None):
@@ -266,9 +269,10 @@ class PreviewDialog(QDialog):
         nq = (len(pr.plan.quarantines) + len(pr.plan.updates)) if pr.plan else 0
         # The box only means something once the list it refers to has been shown.
         self.quarantine_seen = nq == 0
+        large = [w for w, on in (("removal", pr.mass_delete), ("replacement", pr.mass_update)) if on]
         self.reviewed.setText(
             (f"I have reviewed the quarantine list ({nq:,} files)" if nq else "I have reviewed the changes")
-            + (" and allow this large removal" if pr.mass_delete else "")
+            + (f" and allow this large {' and '.join(large)}" if large else "")
             + ". With no rows selected, this approves all changes."
         )
         self.summary.blockSignals(True)
@@ -321,8 +325,9 @@ class PreviewDialog(QDialog):
                 f"(peak {fmt_bytes(sp.peak)}), leaving {fmt_bytes(sp.free_after)}."
             )
             parts += [f"<span style='color:{color if i == 0 else 'inherit'}'>• {m}</span>" for i, m in enumerate(sp.messages)]
-        if pr.mass_delete:
-            parts.append(f"<span style='color:{text_color('amber', self)}'><b>Needs review:</b> {pr.mass_delete}</span>")
+        for reason in (pr.mass_delete, pr.mass_update):
+            if reason:
+                parts.append(f"<span style='color:{text_color('amber', self)}'><b>Needs review:</b> {reason}</span>")
         if pr.backup_created:
             parts.append(f"The backup folder {html.escape(pr.pair.backup)} doesn't exist yet. The sync creates it.")
         parts.append(f"<span style='color:gray'>NTFS last-access updates: {pr.last_access}</span>")
@@ -495,7 +500,11 @@ class PreviewDialog(QDialog):
             sub = plan.restricted(set(sel), batch)
             n = sum(sub.category_count(c) for c in sel)
             to_write = sum(c.entry.size for c in sub.copies) + sum(u.entry.size for u in sub.updates)
-            needs_mass_ok = bool(pr.mass_delete) and "quarantine_deleted" in sel and batch is None
+            large = [w for w, on in (
+                ("removal", bool(pr.mass_delete) and "quarantine_deleted" in sel and batch is None),
+                ("replacement", bool(pr.mass_update) and "updated" in sel),
+            ) if on]
+            needs_mass_ok = bool(large)
             label = f"Sync selected ({n:,} changes)"
             if batch is not None:
                 label = f"Sync selected ({n:,} changes, quarantine batch {self._batch_index() + 1} of {len(self.batches)})"
@@ -507,7 +516,8 @@ class PreviewDialog(QDialog):
                          if c == "quarantine_deleted" else LABELS[c] for c in sel]
             text = "<b>Approved:</b> " + ", ".join(names) + f". {n:,} changes, {fmt_bytes(to_write)} to write."
             if needs_mass_ok and not self.reviewed.isChecked():
-                text += f" <span style='color:{text_color('amber', self)}'>Tick the box to allow the large removal.</span>"
+                text += (f" <span style='color:{text_color('amber', self)}'>Tick the box to allow the large "
+                         f"{' and '.join(large)}.</span>")
             self.selection_label.setText(text)
         else:
             self.run_btn.setText("Sync all changes")
@@ -528,7 +538,8 @@ class PreviewDialog(QDialog):
         only = sel or None
         batch = self._batch_rels() if "quarantine_deleted" in sel else None
         allow_mass = bool(pr.mass_delete) and self.reviewed.isChecked() and batch is None
-        self.run_requested.emit(pr, pr.plan.signature(), allow_mass, only, batch)
+        allow_update = bool(pr.mass_update) and self.reviewed.isChecked() and (not sel or "updated" in sel)
+        self.run_requested.emit(pr, pr.plan.signature(), allow_mass, only, batch, allow_update)
         self.accept()
 
     def _export(self) -> None:

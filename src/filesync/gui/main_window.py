@@ -54,6 +54,7 @@ class SyncSession:
     has_write: bool
     write_need: int
     remaining_batches: int
+    allow_update: bool = False  # many updates approved in the preview (applies to the write step)
 
 
 class MainWindow(QMainWindow):
@@ -153,6 +154,7 @@ class MainWindow(QMainWindow):
         self.cfg = config_mod.load()
         conn = db.connect()
         try:
+            history.reconcile_interrupted(conn)  # runs killed mid-sync would show "running" forever
             self.table.setRowCount(len(self.cfg.pairs))
             for r, p in enumerate(self.cfg.pairs):
                 last = history.last_run(conn, p.id)
@@ -192,8 +194,7 @@ class MainWindow(QMainWindow):
         self.cfg = config_mod.load()
         dlg = PairDialog(self.cfg, parent=self)
         if dlg.exec():
-            self.cfg.pairs.append(dlg.pair)
-            config_mod.save(self.cfg)
+            config_mod.add_pair(dlg.pair)
             self.refresh()
             if QMessageBox.question(self, "FileSync", "Preview the first sync for this pair now?") == QMessageBox.StandardButton.Yes:
                 self._preview([dlg.pair])
@@ -202,11 +203,17 @@ class MainWindow(QMainWindow):
         p = self._selected_pair()
         if not p:
             return
-        old_name = p.name
+        # Edit the pair as it is on disk now (a scheduled run may have recorded its drive identity).
+        self.cfg = config_mod.load()
+        p = next((x for x in self.cfg.pairs if x.id == p.id), None)
+        if p is None:
+            self.refresh()
+            return
+        old_name, old_id = p.name, p.id
         dlg = PairDialog(self.cfg, p, self)
         if not dlg.exec():
             return
-        config_mod.save(self.cfg)
+        config_mod.update_pair(old_id, **dlg.changed_fields())
         if dlg.folder_change is not None:
             self._forget_paused_pair(old_name)
         self.refresh()
@@ -234,8 +241,7 @@ class MainWindow(QMainWindow):
         if p and QMessageBox.question(
             self, "Remove pair", f"Remove pair {p.name!r}?\n\nNo files are touched on either drive."
         ) == QMessageBox.StandardButton.Yes:
-            self.cfg.pairs.remove(p)
-            config_mod.save(self.cfg)
+            config_mod.remove_pair(p.id)
             self.refresh()
 
     # ---------------------------------------------------------------- jobs
@@ -448,7 +454,7 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------ staged sync
     # Preview → stage 1 (quarantine, moves, folder removal) → review & delete → stage 2 (write).
-    def _begin_sync(self, pr, signature, allow, only, batch) -> None:
+    def _begin_sync(self, pr, signature, allow, only, batch, allow_update=False) -> None:
         cats = set(only) if only else set(ACTION_CATEGORIES)
         clear_plan = pr.plan.restricted(cats & set(CLEAR_CATEGORIES), batch)
         write_plan = pr.plan.restricted(cats & set(WRITE_CATEGORIES))
@@ -463,6 +469,7 @@ class MainWindow(QMainWindow):
             # new files are written after the last quarantine batch
             has_write=not write_plan.is_empty and remaining_batches == 0,
             write_need=need.needed + need.largest, remaining_batches=remaining_batches,
+            allow_update=allow_update,
         )
         if not clear_plan.is_empty:
             clear_only = sorted(cats & set(CLEAR_CATEGORIES), key=ACTION_CATEGORIES.index)
@@ -502,7 +509,7 @@ class MainWindow(QMainWindow):
                     self.status.setText(f"{s.name}: stopped after review. Preview again to continue.")
                 return
         if s.has_write:
-            self._run([s.name], s.signature, False, only=s.write_cats, phase="write",
+            self._run([s.name], s.signature, False, allow_mass_update=s.allow_update, only=s.write_cats, phase="write",
                       on_done=self._run_done, text="Step 3 of 3: writing new and updated files…")
         elif s.remaining_batches:
             self._preview([pair], preselect=s.only)
@@ -515,7 +522,7 @@ class MainWindow(QMainWindow):
     def sync_all(self) -> None:
         self._run(None)
 
-    def _run(self, names, expected_summary=None, allow_mass=False, trigger: str = "gui", only=None,
+    def _run(self, names, expected_summary=None, allow_mass=False, allow_mass_update=False, trigger: str = "gui", only=None,
              quarantine_rels=None, phase: str = "all", on_done=None, text: str = "Syncing…") -> None:
         """Run engine.run on a worker thread. "Sync now" and "Sync all" use phase "all":
         both stages back to back with no review pause, like a scheduled run."""
@@ -536,6 +543,7 @@ class MainWindow(QMainWindow):
                 if job.cancel.is_set():
                     break
                 out = engine.run(cfg.get(n), cfg, conn, trigger=trigger, allow_mass_delete=allow_mass,
+                                 allow_mass_update=allow_mass_update,
                                  expected_summary=expected_summary, only=only_set, phase=phase,
                                  quarantine_rels=quarantine_rels, progress=job.report, cancel=job.cancel)
                 outs.append(out)
@@ -553,7 +561,7 @@ class MainWindow(QMainWindow):
         needs = [o for o in outs if o.status == history.NEEDS_REVIEW]
         if needs:
             QMessageBox.warning(self, "Needs review", "\n".join(f"{o.preview.pair.name}: {o.message}" for o in needs)
-                                + "\n\nOpen Preview, check the quarantine list and confirm.")
+                                + "\n\nOpen Preview, check the lists and confirm.")
         aborted = [o for o in outs if o.status == history.ABORTED]
         if aborted:
             QMessageBox.warning(self, "Sync stopped", "\n".join(f"{o.preview.pair.name}: {o.message}" for o in aborted))

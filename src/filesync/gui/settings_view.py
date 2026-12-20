@@ -96,6 +96,12 @@ class SettingsView(QWidget):
         self.max_pct = QDoubleSpinBox(maximum=100, decimals=1, suffix=" % of backup")
         self.max_pct.setValue(s.max_delete_percent)
         f.addRow("…or more than (whichever is larger):", self.max_pct)
+        self.max_upd_count = QSpinBox(maximum=1_000_000)
+        self.max_upd_count.setValue(s.max_update_count)
+        f.addRow("Stop for review if more backup files than this would be replaced by new versions:", self.max_upd_count)
+        self.max_upd_pct = QDoubleSpinBox(maximum=100, decimals=1, suffix=" % of backup")
+        self.max_upd_pct.setValue(s.max_update_percent)
+        f.addRow("…or more than (whichever is larger):", self.max_upd_pct)
         self.reserve_pct = QDoubleSpinBox(maximum=90, decimals=1, suffix=" %")
         self.reserve_pct.setValue(s.reserve_percent)
         f.addRow("Warn if backup drive free space would drop below:", self.reserve_pct)
@@ -152,13 +158,20 @@ class SettingsView(QWidget):
         s.schedule.time = self.time.time().toString("HH:mm")
         s.max_delete_count = self.max_count.value()
         s.max_delete_percent = self.max_pct.value()
+        s.max_update_count = self.max_upd_count.value()
+        s.max_update_percent = self.max_upd_pct.value()
         s.reserve_percent = self.reserve_pct.value()
         s.reserve_min_gb = self.reserve_gb.value()
         s.auto_purge_days = self.purge_days.value() if self.purge.isChecked() else None
 
+    def _store(self) -> None:
+        """Save the settings only: pairs on disk are left as they are."""
+        s = self.cfg.settings
+        config_mod.update_settings(**{k: getattr(s, k) for k in vars(s)})
+
     def _save(self) -> None:
         self._collect()
-        config_mod.save(self.cfg)
+        self._store()
         if sys.platform == "win32":
             set_startup(self.startup.isChecked())
         QMessageBox.information(self, "Settings", "Saved.")
@@ -171,12 +184,12 @@ class SettingsView(QWidget):
             QMessageBox.warning(self, "Schedule", str(e))
             return
         self.cfg.settings.schedule.enabled = True
-        config_mod.save(self.cfg)
+        self._store()
         self._refresh_status()
 
     def _remove(self) -> None:
         scheduler.remove()
         self._collect()
         self.cfg.settings.schedule.enabled = False
-        config_mod.save(self.cfg)
+        self._store()
         self._refresh_status()

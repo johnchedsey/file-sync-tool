@@ -72,21 +72,32 @@ class ScanResult:
 
     def __post_init__(self) -> None:
         self._protected_files: set[str] | None = None
-        self._protected_dirs: tuple[str, ...] | None = None
+        self._protected_dirs: set[str] = set()
+        self._protect_all = False
 
     def _build_protection(self) -> None:
         self._protected_files = {winfs.rel_key(s.rel) for s in self.skipped if not s.is_dir}
-        self._protected_dirs = tuple(winfs.rel_key(s.rel) + os.sep for s in self.skipped if s.is_dir)
+        dirs = {winfs.rel_key(s.rel) for s in self.skipped if s.is_dir}
+        # The root itself unreadable (rel "" or "."): nothing on this side can be trusted.
+        self._protect_all = bool(dirs & {"", "."})
+        self._protected_dirs = dirs - {"", "."}
 
     def is_protected(self, key: str) -> bool:
         """True if ``key`` (or an ancestor folder) could not be read on this side."""
         if self._protected_files is None:
             self._build_protection()
-        assert self._protected_files is not None and self._protected_dirs is not None
-        if key in self._protected_files:
+        assert self._protected_files is not None
+        if self._protect_all or key in self._protected_files:
             return True
-        k = key + os.sep
-        return any(k.startswith(d) for d in self._protected_dirs)
+        if not self._protected_dirs:
+            return False
+        # Check each ancestor folder: O(depth) rather than O(protected folders).
+        parent = os.path.dirname(key)
+        while parent:
+            if parent in self._protected_dirs:
+                return True
+            parent = os.path.dirname(parent)
+        return False
 
     @property
     def total_bytes(self) -> int:
@@ -131,8 +142,13 @@ def scan(root: str, options: ScanOptions | None = None) -> ScanResult:
                     entry = next(it)
                 except StopIteration:
                     break
-                except OSError as e:  # listing failed part-way: protect the whole folder
-                    result.skipped.append(Skipped(rel_dir or ".", R_ERROR, True, str(e)))
+                except OSError as e:
+                    if not rel_dir:
+                        # The root listing failed part-way: what's missing can't be told from what
+                        # was deleted, so the caller aborts the run (CLAUDE.md rules 5 and 6).
+                        raise
+                    # A subfolder's listing failed part-way: protect the whole folder.
+                    result.skipped.append(Skipped(rel_dir, R_ERROR, True, str(e)))
                     break
                 name = entry.name
                 rel = os.path.join(rel_dir, name) if rel_dir else name

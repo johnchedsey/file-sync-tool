@@ -11,6 +11,31 @@ Each version is tagged in git as `vX.Y.Z`. See "Releasing" in [CLAUDE.md](CLAUDE
 
 ## [Unreleased]
 
+### Added
+- **A sync stops for review when it would replace many backup files.** Many files changing at once is what ransomware looks like, and so is a program that rewrites every file (a tag editor, a photo app writing metadata). If a sync would replace more backup files with new versions than the per-run limit, scheduled, command-line and "Sync now" runs stop with **needs review**, the same way they do for too many deleted files. The limit is the larger of 500 files or 5% of the backup, and never more than half of it. You can change it under **Settings › Safety**. To go ahead, tick "I have reviewed…" in the preview, or run `filesync run <pair> --confirm-mass-update`. Old versions still go to quarantine as before.
+
+### Changed
+- Pair names can't contain `< > : " / \ | ? *` or control characters, and can't end with a dot or a space, because the name is used in log file names. Existing pairs with such names keep working and can still be edited.
+- `filesync schedule set` now checks the time (24-hour `HH:MM`) and `--day` (MON to SUN) before it installs the task.
+- A scheduled sync may now run for up to 72 hours (before: 12), so the first full backup of a large library isn't stopped part-way.
+
+### Fixed
+- If listing the top level of the source folder failed part-way (for example, a USB drive dropping out for a moment), backup files the listing hadn't reached went to quarantine as if they had been deleted. The sync now stops with "Could not scan" and changes nothing.
+- If a folder or file in the backup couldn't be read, the matching source files were copied over the backup copies without quarantining them first. They are now left alone and listed as **Not copied: backup location unreadable** in the preview, in `filesync preview` and in the run's warning.
+- A pair name containing characters such as `?`, `*` or `:` made every sync of that pair fail, and the run stayed "running" in History.
+- A sync that was killed part-way (power loss, the scheduled task's time limit, Windows shutting down) stayed "running" in History and in the tray forever. These runs are now shown as aborted, with "Interrupted (FileSync was closed or the PC shut down before the run finished)".
+- Saving settings could undo changes that another FileSync process had just made. `filesync run --all` could drop a pair added in the window while it ran. Editing or removing a pair in the window could forget the drive identity that a scheduled sync had just recorded, which weakened the drive check until the next sync. Each change now saves only what it changes, and two FileSync processes saving at the same time no longer interfere.
+- A sync approved in a preview could still go ahead if a different set of files had changed, as long as the counts and total sizes were the same. It now stops with "Files changed since the preview".
+- If an updated file's new version couldn't be put in place, the backup was left with no file at that path and the old version in quarantine. The old version is now put back.
+- Cancelling or pausing a sync left `_SyncTrash\manifest.json` out of date.
+- If FileSync crashed just after moving a file into quarantine, the file could stay in `_SyncTrash` with no record, so it never appeared for review. The next sync now records it.
+- Automatic purging of old quarantine (if turned on) no longer runs after a cancelled or paused sync, or between the two steps of a staged sync.
+- `filesync` now gives a clear message for a damaged `config.json` and leaves the file as it is. Before, it showed a traceback. Unexpected internal errors are no longer reported as "no folder pair named…".
+- Opening a source file could leak a Windows file handle if the last step of opening it failed.
+
+### Internal
+- The test that checks which modules may write files now reads the code's structure rather than searching text. It also catches `open(..., "w")`, `pathlib`, `os.open`, Win32 file functions and shell commands, and it checks that each user-chosen export checks its target folder first.
+
 ## [0.5.0] - 2026-11-27
 
 ### Changed

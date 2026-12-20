@@ -107,8 +107,17 @@ def _open_readonly(path: str) -> BinaryIO:
     if h is None or h == wintypes.HANDLE(-1).value:
         err = ctypes.get_last_error()
         raise ctypes.WinError(err)  # OSError subclass with .winerror (PermissionError for 5/32)
-    fd = msvcrt.open_osfhandle(h, os.O_RDONLY | os.O_BINARY)
-    return os.fdopen(fd, "rb")
+    try:
+        fd = msvcrt.open_osfhandle(h, os.O_RDONLY | os.O_BINARY)
+    except BaseException:
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle(h)  # the handle isn't owned by a file descriptor yet: close it here
+        raise
+    try:
+        return os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)  # closes the handle too
+        raise
 
 
 def partial_hash_stream(f: BinaryIO, size: int, chunk: int = 64 * 1024) -> str:

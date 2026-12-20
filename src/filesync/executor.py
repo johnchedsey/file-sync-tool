@@ -8,7 +8,7 @@ import threading
 from dataclasses import dataclass, field
 from typing import Callable
 
-from .dest import DestWriter, SourceChanged
+from .dest import DestWriter, PathGuardError, SourceChanged
 from .planner import Plan, Q_DELETED, Q_REPLACED
 from .quarantine import QuarantineStore
 from .scanner import R_ACCESS, R_ERROR, R_IN_USE
@@ -49,6 +49,27 @@ def execute(
     log: logging.Logger,
     progress: Progress | None = None,
     cancel: threading.Event | None = None,
+) -> RunResult:
+    try:
+        return _apply(plan, reader, writer, store, run_id, log, progress, cancel)
+    finally:
+        # Also after a cancel, a pause or an error: the JSON mirror of the quarantine
+        # manifest is there in case the app data is lost.
+        try:
+            store.flush_manifest()
+        except (OSError, PathGuardError) as e:
+            log.warning("could not update %s: %s", "_SyncTrash\\manifest.json", e)
+
+
+def _apply(
+    plan: Plan,
+    reader: SourceReader,
+    writer: DestWriter,
+    store: QuarantineStore,
+    run_id: int,
+    log: logging.Logger,
+    progress: Progress | None,
+    cancel: threading.Event | None,
 ) -> RunResult:
     # Stage 1 (clear: quarantine, moves, folder removal) always completes before stage 2
     # (write: updates, new folders, new files, attributes), so space is freed before data is written.
@@ -128,8 +149,9 @@ def execute(
             res.skipped.append((u.entry.rel, reason))
             log.warning("SKIP update %s (%s): %s", u.entry.rel, reason, e)
             continue
+        qrel = None
         try:
-            store.add(u.old, Q_REPLACED, run_id)
+            qrel = store.add(u.old, Q_REPLACED, run_id)
             writer.commit(staged)
             res.done["updated"] += 1
             res.done["bytes_copied"] += u.entry.size
@@ -138,6 +160,14 @@ def execute(
             writer.discard(staged)
             res.failed.append((u.entry.rel, str(e)))
             log.error("update failed %s: %s", u.entry.rel, e)
+            if qrel is not None:
+                # The new version isn't in place: put the old one back rather than leave a hole.
+                try:
+                    store.undo_add(qrel)
+                    log.info("put the old version of %s back", u.old.rel)
+                except Exception as e2:  # noqa: BLE001
+                    log.error("could not put the old version of %s back; it stays in quarantine as %s: %s",
+                              u.old.rel, qrel, e2)
 
     # 5. create folders
     for rel in plan.mkdirs:
@@ -184,11 +214,12 @@ def execute(
             log.error("attributes failed %s: %s", a.entry.rel, e)
 
     res.steps_done = total
-    store.flush_manifest()
     for rel, reason in [(s.rel, s.reason) for s in plan.skipped]:
         log.warning("SKIPPED (source) %s: %s", rel, reason)
     if plan.protected:
         log.info("%d backup files kept because their source location could not be read", len(plan.protected))
+    for b in plan.blocked:
+        log.warning("NOT COPIED %s: its place in the backup could not be read; the backup was left as it is", b.rel)
     return res
 
 
