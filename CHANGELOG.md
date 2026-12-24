@@ -13,6 +13,9 @@ Each version is tagged in git as `vX.Y.Z`. See "Releasing" in [CLAUDE.md](CLAUDE
 
 ## [0.8.0] - 2026-12-24
 
+### Fixed
+- FileSync could crash as it closed if you had used **Preview all**. This happened after any sync had finished. Closed previews also no longer stay in memory.
+
 ### Changed
 - **Preview all shows at a glance which folder pairs have changes.** A line at the top says how many pairs were checked and how many have changes, are blocked or have files that can't be read, and the folder pair list shows each pair's number of changes. The window opens on the first pair with changes; before, it always opened on the first pair, so it could look as if only that one had been checked.
 

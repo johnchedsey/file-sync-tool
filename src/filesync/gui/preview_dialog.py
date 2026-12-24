@@ -207,7 +207,8 @@ class PreviewDialog(QDialog):
             for r in results:
                 self.pair_box.addItem(f"{r.pair.name}  ({pair_status(r)})")
             self.pair_box.setCurrentIndex(results.index(first))
-            self.pair_box.currentIndexChanged.connect(lambda i: self._show(self.results[i]))
+            # Not a lambda: one that holds ``self`` keeps the window alive, and FileSync can then crash as it quits.
+            self.pair_box.currentIndexChanged.connect(self._pair_chosen)
             pick.addWidget(self.pair_box, 1)
             lay.addLayout(pick)
 
@@ -320,6 +321,9 @@ class PreviewDialog(QDialog):
         super().done(result)
 
     # ------------------------------------------------------------------ display
+    def _pair_chosen(self, index: int) -> None:
+        self._show(self.results[index])
+
     def _show(self, pr: PreviewResult) -> None:
         self.current = pr
         p = pr.pair

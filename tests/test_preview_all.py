@@ -1,7 +1,9 @@
 """The preview window for several folder pairs: which pairs have changes, without opening each one."""
 
 import contextlib
+import gc
 import os
+import weakref
 
 import pytest
 
@@ -106,7 +108,8 @@ def test_a_line_above_the_list_says_every_pair_was_checked(pairs):
 def test_the_line_leaves_out_blocked_when_nothing_is(pairs):
     pairs.add("quiet")
     pairs.add("calm")
-    text = pairs.window().overview.text()
+    window = pairs.window()
+    text = window.overview.text()
     assert "2 folder pairs checked" in text and "none with changes" in text and "blocked" not in text
 
 
@@ -160,3 +163,35 @@ def test_a_full_drive_does_not_mark_pairs_with_nothing_to_copy_as_blocked(pairs,
     window = pairs.window()
     assert entries(window) == ["quiet  (no changes)", "busy  (1 change, blocked)", "cleanup  (1 change)"]
     assert "2 with changes, 1 blocked" in window.overview.text()
+
+
+def test_a_preview_window_is_freed_as_soon_as_it_is_dropped(pairs):
+    """One kept alive by its own callbacks could outlive Qt and crash FileSync while it quits."""
+    pairs.add("a")
+    pairs.add("b")
+    window = pairs.window()
+    freed = weakref.ref(window)
+    gc.disable()  # a reference cycle would wait for the garbage collector, perhaps until after Qt has gone
+    try:
+        del window
+        assert freed() is None
+    finally:
+        gc.enable()
+
+
+def test_the_main_window_does_not_keep_closed_previews(pairs, monkeypatch):
+    from PySide6.QtCore import QCoreApplication, QEvent
+
+    from filesync.gui.main_window import MainWindow
+
+    pairs.add("a")
+    pairs.add("b")
+    with pairs.sources_unchanged():
+        results = engine.preview_all(pairs.env.cfg, pairs.env.conn)
+    monkeypatch.setattr(PreviewDialog, "exec", lambda self: 0)
+    main = MainWindow()
+    main._show_preview(results)
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    assert main.findChildren(PreviewDialog) == []
+    main.keep_in_tray = False
+    main.close()

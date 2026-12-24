@@ -451,6 +451,7 @@ class MainWindow(QMainWindow):
         dlg = PreviewDialog(results, config_mod.load().source_roots(), self, preselect=preselect)
         dlg.run_requested.connect(self._begin_sync)
         dlg.exec()
+        dlg.deleteLater()  # as a child of this window it would stay in memory, with every file it listed
 
     # ------------------------------------------------------------ staged sync
     # Preview → stage 1 (quarantine, moves, folder removal) → review & delete → stage 2 (write).
