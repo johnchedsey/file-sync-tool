@@ -11,6 +11,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 
 import pytest
@@ -307,3 +308,104 @@ def test_the_tests_never_see_the_sessions_project(gate, project, monkeypatch):
     write(project / "tests" / "test_env.py",
           "import os\n\ndef test_env():\n    assert 'CLAUDE_PROJECT_DIR' not in os.environ\n")
     assert gate.check({"cwd": str(project)}) == (0, "")
+
+
+def test_an_error_in_one_checkout_does_not_hide_failures_in_the_other(gate, project, tmp_path, monkeypatch):
+    tree = add_worktree(project, tmp_path / "tree")
+    break_code(project)
+    unusable = str(tmp_path / "no-such-python.exe")
+    monkeypatch.setattr(gate, "find_python", lambda root: sys.executable if os.path.samefile(root, project) else unusable)
+    code, message = gate.check({"cwd": str(tree)}, str(project))
+    assert code == gate.BLOCK
+    assert "test_answer" in message
+    assert "did not run" in message
+
+
+def test_a_pass_is_not_trusted_if_the_code_changed_during_the_run(gate, project, monkeypatch):
+    def pass_while_someone_edits(*args):
+        break_code(project)
+        return True, ""
+
+    real = gate.run_tests
+    monkeypatch.setattr(gate, "run_tests", pass_while_someone_edits)
+    code, message = gate.check({"cwd": str(project)})
+    assert code == 0
+    assert "changed while" in message
+    monkeypatch.setattr(gate, "run_tests", real)
+    assert gate.check({"cwd": str(project)})[0] == gate.BLOCK
+
+
+def test_restoring_the_code_from_before_a_changed_run_is_tested_again(gate, project, monkeypatch):
+    runs = []
+
+    def pass_while_someone_edits(*args):
+        runs.append(1)
+        break_code(project)
+        return True, ""
+
+    monkeypatch.setattr(gate, "run_tests", pass_while_someone_edits)
+    gate.check({"cwd": str(project)})
+    write(project / "src" / "pkg.py", "def answer():\n    return 42\n")
+    gate.check({"cwd": str(project)})
+    assert len(runs) == 2
+
+
+def test_failing_tests_that_rewrite_files_never_loop(gate, project, monkeypatch):
+    runs = []
+
+    def fail_and_write(*args):
+        runs.append(1)
+        write(project / "tests" / "output.txt", str(len(runs)))
+        return False, "failed"
+
+    monkeypatch.setattr(gate, "run_tests", fail_and_write)
+    codes = [gate.check({"cwd": str(project), "stop_hook_active": n > 0})[0] for n in range(gate.MAX_BLOCKS + 1)]
+    assert codes == [gate.BLOCK] * gate.MAX_BLOCKS + [0]
+    assert gate.check({"cwd": str(project)})[0] == gate.BLOCK  # a new turn starts counting again
+
+
+def test_a_stalled_git_or_taskkill_does_not_stall_the_gate(gate, project, monkeypatch):
+    def stall(*args, timeout=None, **kwargs):
+        assert timeout, "no time limit"
+        raise subprocess.TimeoutExpired(args[0], timeout)
+
+    class Hung:
+        pid = 0
+
+        def wait(self, timeout=None):
+            raise subprocess.TimeoutExpired("pytest", timeout)
+
+        def kill(self):
+            pass
+
+    monkeypatch.setattr(gate.subprocess, "run", stall)
+    assert gate.main_checkout(str(project)) is None
+    gate.stop_tree(Hung())
+
+
+def test_worktree_of_a_repository_with_an_accented_path_finds_its_venv(gate, tmp_path):
+    root = tmp_path / "Álbum"
+    write(root / "file.txt", "x")
+    write(root / ".venv" / "Scripts" / "python.exe", "")
+    git(tmp_path, "init", "-q", str(root))
+    git(root, "add", "file.txt")
+    git(root, "commit", "-qm", "x")
+    git(root, "worktree", "add", "-q", str(tmp_path / "tree"))
+    assert os.path.samefile(gate.find_python(str(tmp_path / "tree")), root / ".venv" / "Scripts" / "python.exe")
+
+
+def test_two_checkouts_are_tested_at_the_same_time(gate, project, tmp_path, monkeypatch):
+    tree = add_worktree(project, tmp_path / "tree")
+    both_running = threading.Barrier(2, timeout=5)
+    monkeypatch.setattr(gate, "run_tests", lambda *a: both_running.wait() is None or (True, ""))
+    assert gate.check({"cwd": str(tree)}, str(project)) == (0, "")
+    assert not both_running.broken
+
+
+def test_a_different_python_version_runs_the_tests_again(gate, tmp_path):
+    python = tmp_path / "venv" / "Scripts" / "python.exe"
+    write(python, "")
+    write(tmp_path / "venv" / "pyvenv.cfg", "version = 3.14.1\n")
+    before = gate.fingerprint(str(tmp_path), str(python))
+    write(tmp_path / "venv" / "pyvenv.cfg", "version = 3.14.2\n")
+    assert gate.fingerprint(str(tmp_path), str(python)) != before

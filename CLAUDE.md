@@ -117,7 +117,7 @@ schtasks /Query /TN FileSync\Nightly /V
 Work test-first, then review before committing.
 
 1. **Test first.** Use the `tdd` skill for any change in behaviour: see a test fail, make it pass, then tidy up.
-2. **Review.** Run `/tdd-review` before committing or merging a change in behaviour. Blocking findings are fixed first.
+2. **Review.** Run `/tdd-review` before committing or merging a change in behaviour. Blocking findings are fixed first. After a second review the user decides what is left; there is no third.
 3. **Test gate.** `.claude/hooks/test_gate.py` runs the suite whenever Claude is about to finish, and sends Claude back if it fails. If Claude stops again without changing the code, it lets it stop and warns you. It skips code that already passed with the same packages. When Claude ends in a worktree, it tests both that and the project the session started in. It needs `.venv` (a worktree uses the main checkout's), and `python` on the PATH. `tests/test_tdd_gate.py` covers it.
 
 ## Testing rules

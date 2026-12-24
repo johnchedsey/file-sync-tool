@@ -8,8 +8,17 @@ Code that already passed isn't tested again.
 It tests the folder Claude ends in and the project the session started in, when
 those are different checkouts.
 
-It can't tell whether a test was written before the code. The ``tdd`` and
-``tdd-review`` skills cover that. Standard library only.
+This is a safety net for ordinary mistakes, not a security boundary. Accepted
+limits, which reviews shouldn't raise again unless they start to cause trouble:
+
+- It can't tell whether a test was written before the code. The ``tdd`` and
+  ``tdd-review`` skills cover that.
+- When it can't run the tests, or the code changes during a run, it warns the
+  user instead of blocking.
+- A worktree that Claude edited but didn't end in isn't tested.
+- If this file is missing, Claude Code reports a hook error and lets Claude stop.
+
+Standard library only.
 """
 
 from __future__ import annotations
@@ -25,6 +34,8 @@ from concurrent.futures import ThreadPoolExecutor
 
 BLOCK = 2
 TEST_TIMEOUT = 300  # seconds; keep it below the hook's timeout in settings.json
+HELPER_TIMEOUT = 10  # seconds, for git and taskkill
+MAX_BLOCKS = 5  # in a row, in case the tests themselves keep changing the files
 OUTPUT_LINES = 40
 MARKER = os.path.join(".claude", "hooks", "test_gate.py")
 STATE = os.path.join(".claude", "test-gate-state.json")
@@ -56,8 +67,8 @@ def main_checkout(root: str) -> str | None:
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
     try:
         common = subprocess.run(["git", "rev-parse", "--git-common-dir"], cwd=root, env=env,
-                                capture_output=True, text=True)
-    except OSError:
+                                capture_output=True, encoding="utf-8", errors="replace", timeout=HELPER_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired):
         return None
     if common.returncode != 0:
         return None
@@ -133,13 +144,13 @@ def run_tests(root: str, python: str, timeout: float) -> tuple[bool, str]:
 
 def stop_tree(proc: subprocess.Popen) -> None:
     """A venv's python.exe starts the real Python as a child, so stop both."""
-    if os.name == "nt":
-        subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True)
-    else:
-        proc.kill()
     try:
-        proc.wait(10)
-    except subprocess.TimeoutExpired:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, timeout=HELPER_TIMEOUT)
+        else:
+            proc.kill()
+        proc.wait(HELPER_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired):
         pass  # it won't die, but the failure must still be reported
 
 
@@ -173,20 +184,33 @@ def check_checkout(root: str, stopping_again: bool) -> tuple[int, str]:
         return 0, f"Test gate: the tests did not run, because {root} has no .venv."
     code = fingerprint(root, python)
     last = load_state(root)
-    if last == {"code": code, "passed": True}:
+    if last.get("code") == code and last.get("passed") is True:
         return 0, ""
     passed, output = run_tests(root, python, TEST_TIMEOUT)
-    saved = save_state(root, {"code": code, "passed": passed})
     if passed:
+        if fingerprint(root, python) != code:
+            return 0, f"Test gate: files in {root} changed while the tests ran, so the pass may be out of date."
+        save_state(root, {"code": code, "passed": True})
         return 0, ""
+    blocks = last.get("blocks", 0) if stopping_again else 0
+    saved = save_state(root, {"code": code, "passed": False, "blocks": blocks + 1})
+    unchanged = last.get("code") == code and last.get("passed") is False
     # Without a saved state there is no telling whether the code changed, so don't risk a loop.
-    if stopping_again and (not saved or last == {"code": code, "passed": False}):
+    if stopping_again and (not saved or unchanged or blocks >= MAX_BLOCKS):
         return 0, f"Test gate: the tests in {root} still fail, and Claude stopped without fixing them."
     return BLOCK, (
         f"The tests in {root} fail, so the work isn't finished. Fix the cause. Don't delete, skip or weaken a test "
         "to get past this. If the failure is expected, or you can't fix it, say so plainly to the user and stop."
         "\n\n" + output
     )
+
+
+def check_safely(root: str, stopping_again: bool) -> tuple[int, str]:
+    """An error in one checkout must not lose the other's result."""
+    try:
+        return check_checkout(root, stopping_again)
+    except Exception as e:
+        return 0, f"Test gate: the tests did not run in {root}: {type(e).__name__}: {e}"
 
 
 def check(payload: dict, project_dir: str | None = None) -> tuple[int, str]:
@@ -197,7 +221,7 @@ def check(payload: dict, project_dir: str | None = None) -> tuple[int, str]:
         return 0, ""
     # At the same time, so that two checkouts still fit in the hook's timeout.
     with ThreadPoolExecutor(len(roots)) as pool:
-        results = list(pool.map(lambda root: check_checkout(root, bool(payload.get("stop_hook_active"))), roots))
+        results = list(pool.map(lambda root: check_safely(root, bool(payload.get("stop_hook_active"))), roots))
     return max(code for code, _ in results), "\n\n".join(message for _, message in results if message)
 
 
