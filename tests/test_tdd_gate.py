@@ -21,7 +21,8 @@ PASSING = "from pkg import answer\n\ndef test_answer():\n    assert answer() == 
 
 
 @pytest.fixture
-def gate():
+def gate(monkeypatch):
+    monkeypatch.delenv("CLAUDE_PROJECT_DIR", raising=False)  # set when Claude runs pytest
     spec = importlib.util.spec_from_file_location("test_gate_hook", HOOK)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -34,8 +35,11 @@ def write(path, text):
 
 
 def git(cwd, *args):
+    # An inherited GIT_DIR would send these commits to a real repository.
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+    env |= {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
     subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args],
-                   cwd=cwd, check=True, capture_output=True)
+                   cwd=cwd, env=env, check=True, capture_output=True)
 
 
 @pytest.fixture
@@ -93,7 +97,7 @@ def test_an_edit_after_a_pass_is_tested_again(gate, project):
 def test_second_stop_on_the_same_failing_code_warns_instead_of_looping(gate, project):
     break_code(project)
     assert gate.check({"cwd": str(project)})[0] == gate.BLOCK
-    code, message = gate.check({"cwd": str(project)})
+    code, message = gate.check({"cwd": str(project), "stop_hook_active": True})
     assert code == 0
     assert "still fail" in message
 
@@ -178,3 +182,128 @@ def test_a_file_that_vanishes_while_being_read_does_not_skip_the_tests(gate, pro
 
     monkeypatch.setattr(gate.os, "walk", walk_with_ghost)
     assert gate.check({"cwd": str(project)})[0] == gate.BLOCK
+
+
+def test_a_new_turn_or_session_is_blocked_by_an_old_failure(gate, project):
+    break_code(project)
+    gate.check({"cwd": str(project)})
+    code, message = gate.check({"cwd": str(project), "stop_hook_active": False})
+    assert code == gate.BLOCK
+    assert "test_answer" in message
+
+
+def add_worktree(project, tree):
+    write(project / ".gitignore", ".venv/\n.claude/test-gate-state.json\n")
+    git(project, "add", ".")
+    git(project, "commit", "-qm", "x")
+    git(project, "worktree", "add", "-q", str(tree))
+    return tree
+
+
+def test_worktree_without_the_gate_is_reported_not_swapped_for_the_main_checkout(gate, project):
+    tree = add_worktree(project, project / ".claude" / "worktrees" / "old")
+    (tree / ".claude" / "hooks" / "test_gate.py").unlink()
+    break_code(tree)
+    code, message = gate.check({"cwd": str(tree)}, str(project))
+    assert code == 0
+    assert "did not run" in message
+    assert str(tree) in message
+
+
+def test_broken_project_blocks_even_from_a_passing_worktree(gate, project, tmp_path):
+    tree = add_worktree(project, tmp_path / "tree")
+    break_code(project)
+    assert gate.check({"cwd": str(tree)}, str(project))[0] == gate.BLOCK
+
+
+def test_broken_worktree_blocks_even_when_the_project_passes(gate, project, tmp_path):
+    tree = add_worktree(project, tmp_path / "tree")
+    break_code(tree)
+    assert gate.check({"cwd": str(tree)}, str(project))[0] == gate.BLOCK
+
+
+def test_unwritable_state_file_still_blocks_and_never_loops(gate, project):
+    (project / ".claude" / "test-gate-state.json").mkdir()  # can't be opened as a file
+    break_code(project)
+    assert gate.check({"cwd": str(project)})[0] == gate.BLOCK
+    code, message = gate.check({"cwd": str(project), "stop_hook_active": True})
+    assert code == 0
+    assert "still fail" in message
+
+
+def test_a_hung_process_that_will_not_die_still_blocks(gate, project, monkeypatch):
+    class Unkillable:
+        pid = 0
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def wait(self, timeout=None):
+            raise subprocess.TimeoutExpired("pytest", timeout)
+
+        def kill(self):
+            pass
+
+    monkeypatch.setattr(gate.subprocess, "Popen", Unkillable)
+    monkeypatch.setattr(gate.subprocess, "run", lambda *a, **k: None)
+    passed, output = gate.run_tests(str(project), sys.executable, 1)
+    assert not passed
+    assert "did not finish" in output
+
+
+@pytest.mark.parametrize("damaged", ["", "{not json", "[]", '{"code": 1}'])
+def test_damaged_state_file_is_ignored(gate, project, damaged):
+    write(project / ".claude" / "test-gate-state.json", damaged)
+    break_code(project)
+    assert gate.check({"cwd": str(project)})[0] == gate.BLOCK
+
+
+def test_upgrading_a_package_runs_the_tests_again(gate, project, tmp_path, monkeypatch):
+    python = tmp_path / "venv" / "Scripts" / "python.exe"
+    packages = tmp_path / "venv" / "Lib" / "site-packages"
+    write(python, "")
+    (packages / "pyside6-6.8.0.dist-info").mkdir(parents=True)
+    runs = []
+    monkeypatch.setattr(gate, "find_python", lambda root: str(python))
+    monkeypatch.setattr(gate, "run_tests", lambda *a, **k: runs.append(1) or (True, ""))
+    gate.check({"cwd": str(project)})
+    gate.check({"cwd": str(project)})
+    assert len(runs) == 1
+    (packages / "pyside6-6.8.0.dist-info").rename(packages / "pyside6-6.9.0.dist-info")
+    gate.check({"cwd": str(project)})
+    assert len(runs) == 2
+
+
+@pytest.fixture
+def decoy(tmp_path):
+    """A repository that GIT_DIR points at, as when pytest runs from a git hook."""
+    root = tmp_path / "decoy"
+    write(root / "file.txt", "x")
+    git(tmp_path, "init", "-q", str(root))
+    git(root, "add", ".")
+    git(root, "commit", "-qm", "only commit")
+    return root
+
+
+def test_the_git_helper_never_commits_to_an_inherited_repository(project, decoy, monkeypatch):
+    before = (decoy / ".git" / "logs" / "HEAD").read_text()
+    monkeypatch.setenv("GIT_DIR", str(decoy / ".git"))
+    git(project, "add", ".")
+    git(project, "commit", "-qm", "x")
+    assert (decoy / ".git" / "logs" / "HEAD").read_text() == before
+
+
+def test_an_inherited_git_dir_does_not_hide_the_main_checkouts_venv(gate, project, decoy, tmp_path, monkeypatch):
+    tree = add_worktree(project, tmp_path / "tree")
+    write(project / ".venv" / "Scripts" / "python.exe", "")
+    monkeypatch.undo()
+    monkeypatch.setenv("GIT_DIR", str(decoy / ".git"))
+    assert os.path.samefile(gate.find_python(str(tree)), project / ".venv" / "Scripts" / "python.exe")
+
+
+def test_the_tests_never_see_the_sessions_project(gate, project, monkeypatch):
+    """Otherwise these very tests would run the gate on the real project, which runs them again, and so on."""
+    monkeypatch.setenv("CLAUDE_PROJECT_DIR", str(project))
+    write(project / "tests" / "test_env.py",
+          "import os\n\ndef test_env():\n    assert 'CLAUDE_PROJECT_DIR' not in os.environ\n")
+    assert gate.check({"cwd": str(project)}) == (0, "")

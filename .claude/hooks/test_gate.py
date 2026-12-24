@@ -1,9 +1,12 @@
 """Claude Code Stop hook: keep Claude working while the tests fail.
 
 Runs pytest when Claude is about to finish. Exit code 2 sends the failures back
-to Claude. If the code hasn't changed since the last failure, it lets Claude
+to Claude. If Claude then stops again without changing the code, it lets Claude
 stop and warns the user instead, so a failure Claude can't fix never loops.
 Code that already passed isn't tested again.
+
+It tests the folder Claude ends in and the project the session started in, when
+those are different checkouts.
 
 It can't tell whether a test was written before the code. The ``tdd`` and
 ``tdd-review`` skills cover that. Standard library only.
@@ -11,12 +14,14 @@ It can't tell whether a test was written before the code. The ``tdd`` and
 
 from __future__ import annotations
 
+import glob
 import hashlib
 import json
 import os
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 
 BLOCK = 2
 TEST_TIMEOUT = 300  # seconds; keep it below the hook's timeout in settings.json
@@ -27,9 +32,13 @@ WATCHED = ("src", "tests", "pyproject.toml", "CHANGELOG.md", os.path.join(".clau
 
 
 def find_root(start: str) -> str | None:
-    """The nearest folder at or above ``start`` that uses this gate."""
+    """The checkout that ``start`` is in, or the nearest folder that uses this gate.
+
+    It never climbs out of a checkout, so a worktree kept inside the main
+    checkout is never mistaken for it.
+    """
     folder = os.path.realpath(start)
-    while not os.path.isfile(os.path.join(folder, MARKER)):
+    while not (has_gate(folder) or os.path.exists(os.path.join(folder, ".git"))):
         parent = os.path.dirname(folder)
         if parent == folder:
             return None
@@ -37,25 +46,50 @@ def find_root(start: str) -> str | None:
     return folder
 
 
+def has_gate(folder: str) -> bool:
+    return os.path.isfile(os.path.join(folder, MARKER))
+
+
+def main_checkout(root: str) -> str | None:
+    """The checkout that owns the worktree ``root``, or ``root`` itself if it isn't one."""
+    # GIT_DIR and the like, set when run from a git hook, would name another repository.
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+    try:
+        common = subprocess.run(["git", "rev-parse", "--git-common-dir"], cwd=root, env=env,
+                                capture_output=True, text=True)
+    except OSError:
+        return None
+    if common.returncode != 0:
+        return None
+    return os.path.dirname(os.path.realpath(os.path.join(root, common.stdout.strip())))
+
+
 def find_python(root: str) -> str | None:
     """The project's venv Python. A worktree borrows the main checkout's."""
-    roots = [root]
-    try:
-        common = subprocess.run(["git", "rev-parse", "--git-common-dir"], cwd=root, capture_output=True, text=True)
-        if common.returncode == 0:
-            roots.append(os.path.dirname(os.path.realpath(os.path.join(root, common.stdout.strip()))))
-    except OSError:
-        pass
-    for folder in roots:
+    for folder in (root, main_checkout(root)):
         for rel in (("Scripts", "python.exe"), ("bin", "python")):
-            python = os.path.join(folder, ".venv", *rel)
+            python = os.path.join(folder or root, ".venv", *rel)
             if os.path.isfile(python):
                 return python
     return None
 
 
-def fingerprint(root: str) -> str:
-    """A digest of every file that can change the test result."""
+def installed_packages(python: str) -> list[str]:
+    """Name and version of each package in the venv, plus its Python version."""
+    venv = os.path.dirname(os.path.dirname(python))
+    found = []
+    for folder in glob.glob(os.path.join(glob.escape(venv), "[Ll]ib", "**", "site-packages"), recursive=True):
+        found.extend(n for n in os.listdir(folder) if n.endswith((".dist-info", ".egg-info")))
+    try:
+        with open(os.path.join(venv, "pyvenv.cfg"), encoding="utf-8", errors="replace") as f:
+            found.append(f.read())
+    except OSError:
+        pass
+    return sorted(found)
+
+
+def fingerprint(root: str, python: str) -> str:
+    """A digest of the files and packages that can change the test result."""
     files = []
     for name in WATCHED:
         path = os.path.join(root, name)
@@ -72,6 +106,7 @@ def fingerprint(root: str) -> str:
         except OSError:  # locked, or deleted since it was listed: still run the tests
             content = "unreadable"
         digest.update(f"{os.path.relpath(path, root)}\0{content}\n".encode())
+    digest.update("\n".join(installed_packages(python)).encode())
     return digest.hexdigest()
 
 
@@ -80,6 +115,8 @@ def run_tests(root: str, python: str, timeout: float) -> tuple[bool, str]:
     # First on the path, so a worktree tests its own code, not the main checkout's.
     env["PYTHONPATH"] = os.pathsep.join(p for p in (os.path.join(root, "src"), env.get("PYTHONPATH")) if p)
     env["PYTHONIOENCODING"] = "utf-8"
+    # The gate's own tests would run the gate on this project again, without end.
+    env.pop("CLAUDE_PROJECT_DIR", None)
     # A file, not a pipe: a leftover child process could hold a pipe open forever.
     with tempfile.TemporaryFile() as out:
         proc = subprocess.Popen([python, "-m", "pytest", "-q", "--tb=short"], cwd=root, env=env,
@@ -100,7 +137,10 @@ def stop_tree(proc: subprocess.Popen) -> None:
         subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True)
     else:
         proc.kill()
-    proc.wait(10)
+    try:
+        proc.wait(10)
+    except subprocess.TimeoutExpired:
+        pass  # it won't die, but the failure must still be reported
 
 
 def load_state(root: str) -> dict:
@@ -112,35 +152,53 @@ def load_state(root: str) -> dict:
     return state if isinstance(state, dict) else {}
 
 
-def save_state(root: str, state: dict) -> None:
-    with open(os.path.join(root, STATE), "w", encoding="utf-8") as f:
-        json.dump(state, f)
+def save_state(root: str, state: dict) -> bool:
+    try:
+        with open(os.path.join(root, STATE), "w", encoding="utf-8") as f:
+            json.dump(state, f)
+    except OSError:
+        return False
+    return True
+
+
+def check_checkout(root: str, stopping_again: bool) -> tuple[int, str]:
+    """Test one checkout. ``stopping_again``: a Stop hook already sent Claude back."""
+    if not has_gate(root):
+        owner = main_checkout(root)
+        if owner and has_gate(owner):
+            return 0, f"Test gate: the tests did not run in {root}, because its branch doesn't have the gate."
+        return 0, ""  # some other project
+    python = find_python(root)
+    if python is None:
+        return 0, f"Test gate: the tests did not run, because {root} has no .venv."
+    code = fingerprint(root, python)
+    last = load_state(root)
+    if last == {"code": code, "passed": True}:
+        return 0, ""
+    passed, output = run_tests(root, python, TEST_TIMEOUT)
+    saved = save_state(root, {"code": code, "passed": passed})
+    if passed:
+        return 0, ""
+    # Without a saved state there is no telling whether the code changed, so don't risk a loop.
+    if stopping_again and (not saved or last == {"code": code, "passed": False}):
+        return 0, f"Test gate: the tests in {root} still fail, and Claude stopped without fixing them."
+    return BLOCK, (
+        f"The tests in {root} fail, so the work isn't finished. Fix the cause. Don't delete, skip or weaken a test "
+        "to get past this. If the failure is expected, or you can't fix it, say so plainly to the user and stop."
+        "\n\n" + output
+    )
 
 
 def check(payload: dict, project_dir: str | None = None) -> tuple[int, str]:
     """Return the exit code and a message: for Claude on a block, else for the user."""
-    root = find_root(payload.get("cwd") or os.getcwd())
-    if root is None and project_dir:
-        root = find_root(project_dir)
-    if root is None:
+    starts = [payload.get("cwd") or os.getcwd(), project_dir]
+    roots = list(dict.fromkeys(root for root in (find_root(s) for s in starts if s) if root))
+    if not roots:
         return 0, ""
-    code = fingerprint(root)
-    last = load_state(root)
-    if last == {"code": code, "passed": True}:
-        return 0, ""
-    python = find_python(root)
-    if python is None:
-        return 0, f"Test gate: the tests did not run, because {root} has no .venv."
-    passed, output = run_tests(root, python, TEST_TIMEOUT)
-    save_state(root, {"code": code, "passed": passed})
-    if passed:
-        return 0, ""
-    if last == {"code": code, "passed": False}:
-        return 0, "Test gate: the tests still fail, and Claude stopped without changing the code further."
-    return BLOCK, (
-        "The tests fail, so the work isn't finished. Fix the cause. Don't delete, skip or weaken a test to get "
-        "past this. If the failure is expected, or you can't fix it, say so plainly to the user and stop.\n\n" + output
-    )
+    # At the same time, so that two checkouts still fit in the hook's timeout.
+    with ThreadPoolExecutor(len(roots)) as pool:
+        results = list(pool.map(lambda root: check_checkout(root, bool(payload.get("stop_hook_active"))), roots))
+    return max(code for code, _ in results), "\n\n".join(message for _, message in results if message)
 
 
 def main(stdin: str) -> int:
