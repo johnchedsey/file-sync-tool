@@ -83,7 +83,7 @@ def test_quarantine_delete_and_export(env, tmp_path):
     items = {i.original_rel: i for i in st.items()}
 
     with env.source_unchanged():
-        written = st.export([items["a.jpg"].id], str(tmp_path / "recovered"), [env.src])
+        written = st.export([items["a.jpg"].id], str(tmp_path / "recovered"), [env.src]).written
     assert open(written[0], "rb").read() == b"A"
 
     res = st.delete([items["b.jpg"].id])

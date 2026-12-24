@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QItemSelection, QItemSelectionModel, QItemSelectionRange, Qt, Signal
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QFileDialog, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton,
@@ -13,16 +13,19 @@ from PySide6.QtWidgets import (
 
 from .. import config as config_mod
 from .. import db
+from ..config import FolderPair
 from ..dest import DestWriter
 from ..planner import Q_DELETED, Q_REPLACED
-from ..quarantine import QItem, QuarantineStore
+from ..quarantine import DeleteResult, QItem, QuarantineStore
 from ..source import SourceReader
 from . import ui_state
 from .common import fmt_bytes, item, open_in_explorer
 from .delete_failed_dialog import DeleteFailedDialog
 
 IMAGE_EXT = {".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp", ".tif", ".tiff"}
-COLS = ["Original path", "Reason", "Size", "Quarantined", "Run", "Still in source?"]
+COLS = ["Original path", "Reason", "Size", "Quarantined", "Run", "Still in source?", "Folder pair"]
+PAIR_COL = COLS.index("Folder pair")
+ALL_PAIRS = "*"  # the "All folder pairs" entry's data, in place of a pair ID
 
 
 class QuarantineView(QWidget):
@@ -69,7 +72,8 @@ class QuarantineView(QWidget):
         self.split = split = QSplitter(Qt.Orientation.Horizontal)
         self.table = QTableWidget(0, len(COLS))
         self.table.setHorizontalHeaderLabels(COLS)
-        ui_state.draggable(self.table.horizontalHeader(), {0: 340, 1: 130, 2: 90, 3: 140, 4: 50})
+        ui_state.draggable(self.table.horizontalHeader(), {0: 340, 1: 130, 2: 90, 3: 140, 4: 50, PAIR_COL: 130})
+        self.table.horizontalHeader().moveSection(PAIR_COL, 1)  # next to the path, not scrolled out of sight
         self.table.verticalHeader().hide()
         self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QTableWidget.SelectionMode.ExtendedSelection)
@@ -124,42 +128,44 @@ class QuarantineView(QWidget):
         current = self.pair_box.currentText()
         self.pair_box.blockSignals(True)
         self.pair_box.clear()
+        if len(self.cfg.pairs) > 1:
+            self.pair_box.addItem("All folder pairs", ALL_PAIRS)
         for p in self.cfg.pairs:
             self.pair_box.addItem(p.name, p.id)
         idx = self.pair_box.findData(self.fixed_pair) if self.fixed_pair else self.pair_box.findText(current)
+        if idx < 0 and self.cfg.pairs:
+            idx = self.pair_box.findData(self.cfg.pairs[0].id)  # not "All folder pairs": that reads every source
         self.pair_box.setCurrentIndex(max(idx, 0))
         self.pair_box.blockSignals(False)
         self.refresh()
 
-    def _pair(self):
+    def _shown_pairs(self) -> list[FolderPair]:
         pid = self.pair_box.currentData()
-        return next((p for p in self.cfg.pairs if p.id == pid), None)
+        return [p for p in self.cfg.pairs if pid in (p.id, ALL_PAIRS)]
 
-    def _store(self, conn) -> QuarantineStore | None:
-        p = self._pair()
-        if p is None:
-            return None
-        return QuarantineStore(conn, p.id, DestWriter(p.backup, self.cfg.source_roots()))
+    def _store(self, conn, pair: FolderPair) -> QuarantineStore:
+        return QuarantineStore(conn, pair.id, DestWriter(pair.backup, self.cfg.source_roots()))
 
     def refresh(self) -> None:
+        self.table.clearSelection()  # it goes by row number, and the rows are about to hold other files
+        pairs = {p.id: p for p in self._shown_pairs()}
         conn = db.connect()
         try:
-            st = self._store(conn)
-            self.items = st.items() if st else []
+            self.items = [i for p in pairs.values() for i in self._store(conn, p).items()]
         finally:
             conn.close()
         if self.run_ids is not None and not self.all_held.isChecked():
             wanted = set(self.run_ids)
             self.items = [i for i in self.items if i.run_id in wanted]
-        p = self._pair()
-        reader = SourceReader(p.source) if p else None
-        src_ok = bool(reader and reader.exists())
+        readers = {p.id: SourceReader(p.source) for p in pairs.values()}
+        online = {pid for pid, reader in readers.items() if reader.exists()}
         self.table.setSortingEnabled(False)
         self.table.setRowCount(len(self.items))
         for r, it in enumerate(self.items):
             still = "source offline"
-            if src_ok:
-                still = "yes (renamed back?)" if reader.stat(it.original_rel) else "no"  # read-only check
+            if it.pair_id in online:
+                # read-only check
+                still = "yes (renamed back?)" if readers[it.pair_id].stat(it.original_rel) else "no"
             cells = [
                 item(it.original_rel, it.id),
                 item(it.reason),
@@ -167,10 +173,12 @@ class QuarantineView(QWidget):
                 item(it.quarantined_at.replace("T", " ")),
                 item(it.run_id),
                 item(still),
+                item(pairs[it.pair_id].name),
             ]
             for c, cell in enumerate(cells):
                 self.table.setItem(r, c, cell)
         self.table.setSortingEnabled(True)
+        self.table.setColumnHidden(PAIR_COL, self.pair_box.currentData() != ALL_PAIRS)
         self._apply_filter()
 
     def _apply_filter(self) -> None:
@@ -195,17 +203,22 @@ class QuarantineView(QWidget):
         return [by_id[self.table.item(r, 0).data(Qt.ItemDataRole.UserRole)] for r in sorted(rows)]
 
     def select_ids(self, ids: set[int]) -> None:
-        self.table.clearSelection()
-        mode = self.table.selectionMode()
-        self.table.setSelectionMode(QTableWidget.SelectionMode.MultiSelection)
+        """Select these files in one step: row by row, thousands of files would freeze the window."""
+        model = self.table.model()
+        selection = QItemSelection()
         for r in range(self.table.rowCount()):
             if self.table.item(r, 0).data(Qt.ItemDataRole.UserRole) in ids and not self.table.isRowHidden(r):
-                self.table.selectRow(r)
-        self.table.setSelectionMode(mode)
+                selection.append(QItemSelectionRange(model.index(r, 0), model.index(r, len(COLS) - 1)))
+        self.table.selectionModel().select(selection, QItemSelectionModel.SelectionFlag.ClearAndSelect)
+
+    def _by_pair(self, items: list[QItem]) -> list[tuple[FolderPair, list[QItem]]]:
+        """Group files by folder pair: each pair has its own backup folder."""
+        groups = [(p, [i for i in items if i.pair_id == p.id]) for p in self._shown_pairs()]
+        return [(p, held) for p, held in groups if held]
 
     def _qpath(self, it: QItem) -> str:
-        p = self._pair()
-        return os.path.join(p.backup, it.quarantine_rel)
+        [(pair, _)] = self._by_pair([it])
+        return os.path.join(pair.backup, it.quarantine_rel)
 
     def _selection_changed(self) -> None:
         sel = self._selected()
@@ -229,6 +242,12 @@ class QuarantineView(QWidget):
         if sel:
             open_in_explorer(self._qpath(sel[0]), select=True)
 
+    @staticmethod
+    def _problem(pair: FolderPair, items: list[QItem], reason: str) -> str:
+        n = len(items)
+        example = "for example " if n > 1 else ""
+        return f"{pair.name}: {n:,} file{'s' if n != 1 else ''}, {example}{items[0].original_rel}\n{reason}"
+
     def _export(self) -> None:
         sel = self._selected()
         if not sel:
@@ -236,35 +255,56 @@ class QuarantineView(QWidget):
         target = QFileDialog.getExistingDirectory(self, "Copy selected files to…")
         if not target:
             return
+        written, problems = 0, []
         conn = db.connect()
         try:
-            st = self._store(conn)
-            written = st.export([i.id for i in sel], target, self.cfg.source_roots())
+            for pair, held in self._by_pair(sel):
+                res = self._store(conn, pair).export([i.id for i in held], target, self.cfg.source_roots())
+                written += len(res.written)
+                if res.failures:
+                    problems.append(self._problem(pair, [f.item for f in res.failures], res.failures[0].reason))
+                if res.not_held:
+                    problems.append(self._problem(pair, [i for i in held if i.id in res.not_held],
+                                                  "Removed since the list was loaded, so no longer in quarantine. Click Refresh."))
         except Exception as e:  # noqa: BLE001  (PathGuardError if inside a source)
-            QMessageBox.warning(self, "Copy out", f"Not copied: {e}")
+            before = f"\n\nCopied {written:,} files to {target} before that." if written else ""
+            QMessageBox.warning(self, "Copy out", f"Not copied: {e}{before}")
             return
         finally:
             conn.close()
-        QMessageBox.information(self, "Copy out", f"Copied {len(written)} files to {target}.")
+        if written < len(sel):
+            QMessageBox.warning(self, "Copy out", "\n\n".join(
+                [f"Copied {written:,} of {len(sel):,} files to {target}. These were not copied:", *problems]))
+            return
+        QMessageBox.information(self, "Copy out", f"Copied {written:,} files to {target}.")
 
     def _delete(self) -> None:
         sel = self._selected()
         if not sel:
             return
         size = sum(i.size for i in sel)
+        groups = self._by_pair(sel)
+        where = "the backup drive's quarantine"
+        if len(groups) > 1:
+            where = f"the quarantine of {len(groups)} backups: {', '.join(p.name for p, _ in groups)}"
         box = QMessageBox(self)
         box.setIcon(QMessageBox.Icon.Warning)
         box.setWindowTitle("Permanently delete")
         box.setText(f"Permanently delete {len(sel):,} quarantined files ({fmt_bytes(size)})?")
-        box.setInformativeText("This cannot be undone. The files are removed from the backup drive's quarantine. "
+        box.setInformativeText(f"This cannot be undone. The files are removed from {where}. "
                                "Your source folders are not affected.")
         box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel)
         box.setDefaultButton(QMessageBox.StandardButton.Cancel)
         if box.exec() != QMessageBox.StandardButton.Yes:
             return
+        res = DeleteResult()
         conn = db.connect()
         try:
-            res = self._store(conn).delete([i.id for i in sel])
+            for pair, held in groups:
+                done = self._store(conn, pair).delete([i.id for i in held])
+                res.count += done.count
+                res.bytes += done.bytes
+                res.failures += done.failures
         except Exception as e:  # noqa: BLE001 - anything unexpected must still be shown, not lost
             QMessageBox.critical(
                 self, "Delete failed",
@@ -280,6 +320,6 @@ class QuarantineView(QWidget):
             return
         if res.failures:
             self.select_ids({f.item.id for f in res.failures})  # ready to retry once the problem is fixed
-            DeleteFailedDialog(res, self._pair().backup, self).exec()
+            DeleteFailedDialog(res, {p.id: p.backup for p, _ in groups}, self).exec()
         else:
             QMessageBox.information(self, "Deleted", f"Deleted {res.count:,} files ({fmt_bytes(res.bytes)}).")

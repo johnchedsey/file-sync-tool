@@ -3,7 +3,7 @@
 FileSync keeps a backup drive in step with your main drive, like SyncToy's **Echo** mode, but with extra safety for irreplaceable photos and music.
 
 - **New and changed files** are copied to the backup. **Renamed and moved files** are moved within the backup instead of being copied again.
-- **Files deleted from the source are not deleted from the backup.** They go to a hidden `_SyncTrash` folder on the backup drive. You review them in the **Quarantine** tab and delete them yourself when you're sure.
+- **Files deleted from the source are not deleted from the backup.** They go to a hidden `_SyncTrash` folder on the backup drive. You review them in the **Quarantine** tab and delete them yourself when you're sure. Choose **All folder pairs** there to see every pair's files in one list.
 - **FileSync never changes the source.** Source files are opened read-only, and every write is checked to make sure it lands inside the backup folder.
 - **Preview** shows exactly what a sync will do: counts and sizes for each kind of change, the full file lists, and a check that the backup drive has enough space.
 - If a source file is in use or can't be read, it is **skipped** and its backup copy is kept.

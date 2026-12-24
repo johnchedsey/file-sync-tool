@@ -11,6 +11,14 @@ Each version is tagged in git as `vX.Y.Z`. See "Releasing" in [CLAUDE.md](CLAUDE
 
 ## [Unreleased]
 
+### Added
+- **All folder pairs in the Quarantine tab.** Choose **All folder pairs** at the top of the folder pair list to see every pair's quarantined files together, with a column showing which pair each file belongs to. Filtering, preview, **Copy out to…** and permanent delete work across pairs, and the delete confirmation names the pairs involved. The tab still opens on a single pair.
+
+### Fixed
+- Permanently deleting quarantined files while the backup drive was unplugged removed them from the quarantine list as if they had been deleted, although they were still on the drive. They now stay in the list, and FileSync says the drive isn't connected.
+- In the Quarantine tab, switching to another folder pair or refreshing could leave files selected that you hadn't picked, ready to be deleted. The selection is now cleared.
+- **Copy out to…** and `filesync quarantine export` left out files they couldn't read without saying so, and stopped at the first other error. They now copy the rest and report what wasn't copied and why; the command returns exit code 1 in that case.
+
 ## [0.6.1] - 2026-12-20
 
 ### Fixed

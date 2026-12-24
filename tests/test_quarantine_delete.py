@@ -65,6 +65,64 @@ def test_already_missing_file_counts_as_deleted(env):
     assert st.held_totals() == (1, 2)
 
 
+def test_unplugged_backup_drive_keeps_the_files_held(env):
+    """With the drive gone no file can be found, which must not be taken for "already deleted"."""
+    st, items = _quarantine_two(env)
+    unplugged = env.dst + "-unplugged"
+    os.rename(env.dst, unplugged)
+    with env.source_unchanged():
+        res = st.delete([i.id for i in items.values()])
+    os.rename(unplugged, env.dst)
+    assert res.count == 0
+    assert sorted(f.item.original_rel for f in res.failures) == ["a.jpg", "b.jpg"]
+    assert "isn't connected" in res.failures[0].reason
+    assert st.held_totals() == (2, 3)
+
+
+def test_copy_out_carries_on_after_a_file_it_cannot_copy(env, tmp_path, capsys):
+    env.s("album/a.jpg", b"A")
+    env.s("b.jpg", b"BB")
+    env.s("keep.jpg")
+    env.run()
+    os.remove(os.path.join(env.src, "album", "a.jpg"))
+    os.remove(os.path.join(env.src, "b.jpg"))
+    env.run()
+    target = tmp_path / "recovered"
+    target.mkdir()
+    (target / "album").write_text("a file where the album folder should go")
+    capsys.readouterr()
+    with env.source_unchanged():
+        rc = cli.main(["quarantine", "export", env.pair.name, "--all-held", "--to", str(target)])
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert (target / "b.jpg").read_bytes() == b"BB"
+    assert "Copied 1 files" in out and "1 files could not be copied" in out
+    assert os.path.join("album", "a.jpg") in out
+    assert sorted(p.name for p in target.iterdir()) == ["album", "b.jpg"]  # no temp files left
+
+
+def test_copy_out_reports_a_file_that_is_no_longer_there(env, tmp_path, capsys):
+    st, items = _quarantine_two(env)
+    os.remove(os.path.join(env.dst, items["a.jpg"].quarantine_rel))
+    capsys.readouterr()
+    with env.source_unchanged():
+        rc = cli.main(["quarantine", "export", env.pair.name, "--all-held", "--to", str(tmp_path / "recovered")])
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert "Copied 1 files" in out and "a.jpg" in out and "no longer in the quarantine folder" in out
+
+
+def test_copy_out_reports_an_id_that_is_not_in_quarantine(env, tmp_path, capsys):
+    st, items = _quarantine_two(env)
+    capsys.readouterr()
+    ids = f"{items['a.jpg'].id},9999"
+    with env.source_unchanged():
+        rc = cli.main(["quarantine", "export", env.pair.name, "--ids", ids, "--to", str(tmp_path / "recovered")])
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert "Copied 1 files" in out and "Not in quarantine: 9999" in out
+
+
 def test_error_descriptions():
     assert "open in another program" in describe_delete_error(PermissionError(13, "x", None, 32))
     assert "denied access" in describe_delete_error(PermissionError(13, "x", None, 5))

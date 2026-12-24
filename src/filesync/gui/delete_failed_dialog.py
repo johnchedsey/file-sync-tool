@@ -14,7 +14,7 @@ from PySide6.QtWidgets import (
     QApplication, QDialog, QHBoxLayout, QLabel, QPushButton, QTableWidget, QVBoxLayout,
 )
 
-from ..quarantine import DeleteResult
+from ..quarantine import DeleteFailure, DeleteResult
 from ..scanner import TRASH_DIR
 from . import ui_state
 from .common import fmt_bytes, item, reveal_in_explorer
@@ -23,10 +23,11 @@ COLS = ["File", "Problem", "Location in quarantine"]
 
 
 class DeleteFailedDialog(QDialog):
-    def __init__(self, result: DeleteResult, backup_root: str, parent=None):
+    def __init__(self, result: DeleteResult, backups: dict[str, str], parent=None):
+        """``backups`` gives the backup folder of each pair, by pair ID."""
         super().__init__(parent)
         self.result = result
-        self.trash_dir = os.path.join(backup_root, TRASH_DIR)
+        self.backups = backups
         n = len(result.failures)
         self.setWindowTitle("Some files weren't deleted")
         self.resize(960, 420)
@@ -68,7 +69,7 @@ class DeleteFailedDialog(QDialog):
         show.clicked.connect(self.show_in_folder)
         btns.addWidget(show)
         trash = QPushButton("Open quarantine folder")
-        trash.setToolTip(self.trash_dir)
+        trash.setToolTip("Open the quarantine folder that holds the selected file.")
         trash.clicked.connect(self.open_quarantine_folder)
         btns.addWidget(trash)
         copy = QPushButton("Copy details")
@@ -88,18 +89,20 @@ class DeleteFailedDialog(QDialog):
         ui_state.save_header(self.table.horizontalHeader(), "delete_failed")
         super().done(result)
 
-    def _selected_path(self) -> str | None:
+    def _selected_failure(self) -> DeleteFailure | None:
         rows = self.table.selectionModel().selectedRows()
         row = rows[0].row() if rows else 0
-        return self.result.failures[row].path if self.result.failures else None
+        return self.result.failures[row] if self.result.failures else None
 
     def show_in_folder(self) -> None:
-        path = self._selected_path()
-        if path:
-            reveal_in_explorer(path)
+        failure = self._selected_failure()
+        if failure:
+            reveal_in_explorer(failure.path)
 
     def open_quarantine_folder(self) -> None:
-        reveal_in_explorer(self.trash_dir)
+        failure = self._selected_failure()
+        if failure:
+            reveal_in_explorer(os.path.join(self.backups[failure.item.pair_id], TRASH_DIR))
 
     def details_text(self) -> str:
         return "\n\n".join(f"{f.path}\n{f.reason}" for f in self.result.failures)

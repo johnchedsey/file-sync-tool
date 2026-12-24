@@ -228,8 +228,18 @@ def cmd_quarantine(args, cfg, conn) -> int:
             print(f'  explorer /select,"{res.failures[0].path}"')
             return 1
     elif args.q_cmd == "export":
-        written = store.export(ids, args.to, cfg.source_roots())
-        print(f"Copied {len(written)} files to {args.to}")
+        res = store.export(ids, args.to, cfg.source_roots())
+        print(f"Copied {len(res.written)} files to {args.to}")
+        if res.failures:
+            print()
+            print(f"{len(res.failures)} files could not be copied:")
+            for f in res.failures:
+                print(f"  {f.item.original_rel}")
+                print(f"      {f.reason}")
+        if res.not_held:
+            print(f"Not in quarantine: {', '.join(map(str, res.not_held))}")
+        if res.failures or res.not_held:
+            return 1
     return 0
 
 

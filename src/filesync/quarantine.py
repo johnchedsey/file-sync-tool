@@ -15,11 +15,12 @@ import sqlite3
 from dataclasses import dataclass, field
 
 from . import winfs
-from .dest import DestWriter, PathGuardError
+from .dest import DestWriter, PathGuardError, SourceChanged
 from .scanner import TRASH_DIR, FileEntry
 from .source import SourceReader
 
 MANIFEST = os.path.join(TRASH_DIR, "manifest.json")
+BACKUP_OFFLINE = "The backup drive isn't connected or isn't ready. Reconnect it and try again."
 
 
 @dataclass(frozen=True)
@@ -55,6 +56,20 @@ class DeleteResult:
     failures: list[DeleteFailure] = field(default_factory=list)
 
 
+@dataclass(frozen=True)
+class CopyFailure:
+    """A quarantined file that could not be copied out."""
+    item: QItem
+    reason: str
+
+
+@dataclass
+class ExportResult:
+    written: list[str] = field(default_factory=list)  # full paths of the copies
+    failures: list[CopyFailure] = field(default_factory=list)
+    not_held: list[int] = field(default_factory=list)  # requested IDs that aren't in quarantine (any more)
+
+
 def describe_delete_error(exc: Exception) -> str:
     """Explain why a quarantined file couldn't be deleted, and what to try."""
     if isinstance(exc, PathGuardError):
@@ -68,7 +83,7 @@ def describe_delete_error(exc: Exception) -> str:
         return "The backup drive is write-protected."
     if code in (winfs.ERROR_NOT_READY, winfs.ERROR_DEV_NOT_EXIST, winfs.ERROR_DEVICE_NOT_CONNECTED,
                 winfs.ERROR_BAD_NETPATH):
-        return "The backup drive isn't connected or isn't ready. Reconnect it and try again."
+        return BACKUP_OFFLINE
     if code == winfs.ERROR_ACCESS_DENIED or isinstance(exc, PermissionError):
         return ("Windows denied access. The file or its folder may have permissions from another PC "
                 "or user account. Check its Security settings in Explorer (right-click > Properties).")
@@ -224,12 +239,14 @@ class QuarantineStore:
             for item in self._get(ids):
                 status = "deleted"
                 try:
-                    if self.writer.exists(item.quarantine_rel):
-                        self.writer.delete_file(item.quarantine_rel)
-                    else:
-                        status = "missing"
+                    if not self.writer.exists(item.quarantine_rel):
+                        raise FileNotFoundError(item.quarantine_rel)
+                    self.writer.delete_file(item.quarantine_rel)
                 except FileNotFoundError:
-                    status = "missing"  # gone between the check and the delete
+                    if not os.path.isdir(winfs.long_path(self.writer.root)):  # unplugged: the file may still be there
+                        res.failures.append(DeleteFailure(item, self._display_path(item), BACKUP_OFFLINE))
+                        continue
+                    status = "missing"
                 except (OSError, PathGuardError) as e:
                     res.failures.append(DeleteFailure(item, self._display_path(item), describe_delete_error(e)))
                     continue
@@ -262,30 +279,47 @@ class QuarantineStore:
         ]
         return self.delete(ids)
 
-    def export(self, ids: list[int], target_dir: str, forbidden_roots: list[str]) -> list[str]:
+    def export(self, ids: list[int], target_dir: str, forbidden_roots: list[str]) -> ExportResult:
         """Copy held items out to ``target_dir``, keeping their original relative paths.
 
         ``target_dir`` must not be inside any source folder. FileSync never
         writes to a source, so to put a file back you copy it over yourself.
+        A file that can't be copied doesn't stop the others: it is reported in ``failures``.
         """
         out = DestWriter(target_dir, forbidden_roots)
         out.ensure_root()
         backup_reader = SourceReader(self.writer.root)  # read-only access to the backup
-        written = []
-        for item in self._get(ids):
-            entry = backup_reader.stat(item.quarantine_rel)
-            if entry is None:
-                continue
-            entry = FileEntry(item.quarantine_rel, entry.size, entry.mtime_ns, entry.attrs)
-            dst_rel = item.original_rel
-            n = 2
-            while out.exists(dst_rel):
-                stem, ext = os.path.splitext(item.original_rel)
-                dst_rel = f"{stem} ({n}){ext}"
-                n += 1
-            out.commit(out.stage(backup_reader, entry, dst_rel))
-            written.append(os.path.join(out.root, dst_rel))
-        return written
+        items = self._get(ids)
+        res = ExportResult(not_held=sorted(set(ids) - {i.id for i in items}))
+        for item in items:
+            try:
+                dst_rel = self._copy_out(item, backup_reader, out)
+            except (OSError, PathGuardError, SourceChanged) as e:
+                offline = not os.path.isdir(winfs.long_path(self.writer.root))
+                res.failures.append(CopyFailure(item, BACKUP_OFFLINE if offline else str(e)))
+            else:
+                res.written.append(os.path.join(out.root, dst_rel))
+        return res
+
+    @staticmethod
+    def _copy_out(item: QItem, backup_reader: SourceReader, out: DestWriter) -> str:
+        entry = backup_reader.stat(item.quarantine_rel)
+        if entry is None:
+            raise FileNotFoundError("The file is no longer in the quarantine folder, or can't be read.")
+        entry = FileEntry(item.quarantine_rel, entry.size, entry.mtime_ns, entry.attrs)
+        dst_rel = item.original_rel
+        n = 2
+        while out.exists(dst_rel):
+            stem, ext = os.path.splitext(item.original_rel)
+            dst_rel = f"{stem} ({n}){ext}"
+            n += 1
+        staged = out.stage(backup_reader, entry, dst_rel)
+        try:
+            out.commit(staged)
+        except BaseException:
+            out.discard(staged)
+            raise
+        return dst_rel
 
     def _prune_dirs(self, rel_dir: str) -> None:
         while rel_dir and os.path.normcase(rel_dir) != os.path.normcase(TRASH_DIR):
