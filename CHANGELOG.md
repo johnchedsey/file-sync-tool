@@ -11,6 +11,8 @@ Each version is tagged in git as `vX.Y.Z`. See "Releasing" in [CLAUDE.md](CLAUDE
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-24
+
 ### Added
 - **All folder pairs in the Quarantine tab.** Choose **All folder pairs** at the top of the folder pair list to see every pair's quarantined files together, with a column showing which pair each file belongs to. Filtering, preview, **Copy out to…** and permanent delete work across pairs, and the delete confirmation names the pairs involved. The tab still opens on a single pair.
 
