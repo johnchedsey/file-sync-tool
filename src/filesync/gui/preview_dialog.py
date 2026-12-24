@@ -124,6 +124,60 @@ def view_description(plan: Plan, key: str, shown: int) -> str:
     return f"<b>{LABELS[key]}</b> ({shown:,})"
 
 
+def has_changes(pr: PreviewResult) -> bool:
+    return pr.plan is not None and not pr.plan.is_empty
+
+
+def is_blocked(pr: PreviewResult) -> bool:
+    """Pairs on the same drive share one space check, so a full drive only blocks those with something to write."""
+    return pr.error is not None or (pr.blocking and pr.plan.write_bytes() > 0)
+
+
+def has_unreadable(pr: PreviewResult) -> bool:
+    return pr.plan is not None and bool(pr.plan.skipped or pr.plan.blocked)
+
+
+def pair_status(pr: PreviewResult) -> str:
+    """What the folder pair list says about a pair, e.g. "4 changes"."""
+    if pr.error:
+        return "blocked"
+    plan = pr.plan
+    parts = []
+    if n := sum(map(len, (plan.copies, plan.updates, plan.moves, plan.quarantines, plan.attrs))):
+        parts.append(f"{n:,} change{'s' if n != 1 else ''}")
+    elif has_changes(pr):
+        parts.append("folders only")
+    elif not plan.blocked:
+        parts.append("no changes")
+    if plan.blocked:
+        parts.append(f"{len(plan.blocked):,} not copied")
+    if plan.skipped:
+        parts.append(f"{len(plan.skipped):,} skipped")
+    if is_blocked(pr):
+        parts.append("blocked")
+    return ", ".join(parts)
+
+
+def overview_text(results: list[PreviewResult]) -> str:
+    """One line for all pairs: the window shows only one at a time."""
+    changed, blocked, unreadable = (sum(map(f, results)) for f in (has_changes, is_blocked, has_unreadable))
+    parts = [f"{changed:,} with changes" if changed else "none with changes"]
+    if blocked:
+        parts.append(f"{blocked:,} blocked")
+    if unreadable:
+        parts.append(f"{unreadable:,} with files that can't be read")
+    return f"<b>{len(results):,} folder pairs checked</b>: {', '.join(parts)}. Choose a pair to see its changes."
+
+
+def first_to_show(results: list[PreviewResult]) -> PreviewResult:
+    """Not simply the first pair: if that one has no changes, it looks as if there are none at all."""
+    for wanted in (has_changes, is_blocked, has_unreadable):
+        for pr in results:
+            if wanted(pr):
+                return pr
+    return results[0]
+
+
 class PreviewDialog(QDialog):
     #: PreviewResult, plan signature, allow mass removal, approved categories (None = everything),
     #: quarantine batch paths (None = all), allow mass replacement (many updates)
@@ -138,16 +192,21 @@ class PreviewDialog(QDialog):
         self.setWindowTitle("Preview" if len(results) > 1 else f"Preview: {results[0].pair.name}")
         self.resize(1000, 760)
         self.results = results
-        self.current: PreviewResult = results[0]
+        first = first_to_show(results)
+        self.current: PreviewResult = first
         self.current_key = "new"
 
         lay = QVBoxLayout(self)
         if len(results) > 1:
+            self.overview = QLabel(overview_text(results))
+            self.overview.setWordWrap(True)
+            lay.addWidget(self.overview)
             pick = QHBoxLayout()
             pick.addWidget(QLabel("Folder pair:"))
             self.pair_box = QComboBox()
             for r in results:
-                self.pair_box.addItem(r.pair.name + ("  (blocked)" if r.blocking else ""))
+                self.pair_box.addItem(f"{r.pair.name}  ({pair_status(r)})")
+            self.pair_box.setCurrentIndex(results.index(first))
             self.pair_box.currentIndexChanged.connect(lambda i: self._show(self.results[i]))
             pick.addWidget(self.pair_box, 1)
             lay.addLayout(pick)
@@ -251,7 +310,7 @@ class PreviewDialog(QDialog):
         btns.addWidget(self.run_btn)
         btns.addWidget(close)
         lay.addLayout(btns)
-        self._show(results[0])
+        self._show(first)
 
     def done(self, result: int) -> None:
         ui_state.save_geometry(self, "preview")

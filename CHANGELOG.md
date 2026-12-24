@@ -11,6 +11,9 @@ Each version is tagged in git as `vX.Y.Z`. See "Releasing" in [CLAUDE.md](CLAUDE
 
 ## [Unreleased]
 
+### Changed
+- **Preview all shows at a glance which folder pairs have changes.** A line at the top says how many pairs were checked and how many have changes, are blocked or have files that can't be read, and the folder pair list shows each pair's number of changes. The window opens on the first pair with changes; before, it always opened on the first pair, so it could look as if only that one had been checked.
+
 ## [0.7.0] - 2026-12-24
 
 ### Added
