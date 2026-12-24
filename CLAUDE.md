@@ -112,6 +112,14 @@ schtasks /Query /TN FileSync\Nightly /V
    `gh release create vX.Y.Z --verify-tag --title "FileSync X.Y.Z" --notes-file <notes.md> --latest`
    Check with `gh release list`; the new release should be marked **Latest**. Releases are published to GitHub, so only create them when the user asks.
 
+## Development process
+
+Work test-first, then review before committing.
+
+1. **Test first.** Use the `tdd` skill for any change in behaviour: see a test fail, make it pass, then tidy up.
+2. **Review.** Run `/tdd-review` before committing or merging a change in behaviour. Blocking findings are fixed first.
+3. **Test gate.** `.claude/hooks/test_gate.py` runs the suite whenever Claude is about to finish, and sends Claude back if it fails. If Claude stops again without changing the code, it lets it stop and warns you. It skips code that already passed. It needs `.venv` (a worktree uses the main checkout's), and `python` on the PATH. `tests/test_tdd_gate.py` covers it.
+
 ## Testing rules
 
 - Every engine test uses the source-snapshot fixture: paths, sizes, modified times, attributes and SHA-256 are recorded before the test and asserted unchanged afterwards. Do not add engine tests without it.
