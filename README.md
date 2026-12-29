@@ -7,7 +7,7 @@ FileSync keeps a backup drive in step with your main drive, like SyncToy's **Ech
 - **FileSync never changes the source.** Source files are opened read-only, and every write is checked to make sure it lands inside the backup folder.
 - **Preview** shows exactly what a sync will do: counts and sizes for each kind of change, the full file lists, and a check that the backup drive has enough space.
 - If a source file is in use or can't be read, it is **skipped** and its backup copy is kept.
-- Runs automatically through **Windows Task Scheduler**. A **tray icon** shows the status and pops up a notification after each run.
+- Runs automatically through **Windows Task Scheduler**. A **tray icon** shows the status and pops up a notification after each sync (one summary for a whole scheduled sync or **Sync all**).
 
 ## Setup
 

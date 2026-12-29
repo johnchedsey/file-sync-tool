@@ -11,6 +11,13 @@ Each version is tagged in git as `vX.Y.Z`. See "Releasing" in [CLAUDE.md](CLAUDE
 
 ## [Unreleased]
 
+### Changed
+- **A scheduled sync, and Sync all, show one notification when they end**, instead of one for every folder pair. It says how many pairs are backed up, adds up what was copied, updated, moved and quarantined, and names the pairs that had problems, worst first. If the sync ended before reaching every pair, it says how many didn't run. If you cancel or quit during **Sync all**, it says how many pairs were synced. A sync of a single pair still shows that pair's own result.
+
+### Fixed
+- The tray didn't show a notification for the very first sync after installing, or for a sync that ended after another one that had started later.
+- Removing a folder pair whose last sync had failed left the tray icon red until enough other syncs had run.
+
 ## [0.8.0] - 2026-12-24
 
 ### Fixed

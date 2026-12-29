@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import csv
 import os
 import sys
 
 from . import __version__
 from . import config as config_mod
-from . import db, engine, history, safety
+from . import db, engine, history, lock, safety
 from .config import FolderPair
 from .dest import DestWriter
 from .planner import ACTION_CATEGORIES, quarantine_batches
@@ -144,8 +145,15 @@ def cmd_preview(args, cfg, conn) -> int:
 
 
 def cmd_run(args, cfg, conn) -> int:
+    # The tray reports a scheduled sync once, when this lock is released.
+    pairs = _pairs(cfg, args.name, args.all)
+    with lock.scheduled_sync(len(pairs)) if args.trigger == "scheduled" else contextlib.nullcontext():
+        return _run_pairs(pairs, args, cfg, conn)
+
+
+def _run_pairs(pairs: list[FolderPair], args, cfg, conn) -> int:
     rc = 0
-    for p in _pairs(cfg, args.name, args.all):
+    for p in pairs:
         def progress(msg, done, total):
             if not args.quiet and (done % 200 == 0 or done == total):
                 print(f"  [{done}/{total}] {msg}")

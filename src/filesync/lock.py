@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import datetime as dt
 import os
 import time
 from collections.abc import Iterator
@@ -52,6 +53,57 @@ class PairLock:
                 return False
         except AlreadyRunning:
             return True
+
+
+#: Lock name for a whole scheduled sync. Pair ids are hex, so it can't clash with a pair's lock.
+_SCHEDULED_SYNC = "scheduled-sync"
+SCHEDULED_WAIT = 2.0  # seconds
+
+
+@contextlib.contextmanager
+def scheduled_sync(pairs: int = 0) -> Iterator[None]:
+    """Held for a whole scheduled sync, across all its folder pairs, so the tray can tell when
+    it has ended. The file records how many ``pairs`` it set out to sync, and its modified time is
+    when it started. It only informs: if another process has it, the sync goes ahead without it."""
+    with contextlib.ExitStack() as held:
+        deadline = time.monotonic() + SCHEDULED_WAIT
+        while True:
+            try:
+                own = held.enter_context(PairLock(_SCHEDULED_SYNC))
+                assert own._fd is not None
+                os.ftruncate(own._fd, 0)
+                os.write(own._fd, str(pairs).encode())
+                os.utime(own.path)
+                break
+            except AlreadyRunning:  # the tray checking it (a moment), or another scheduled sync
+                if time.monotonic() > deadline:
+                    break
+                time.sleep(0.02)
+            except OSError:  # never a reason not to back up
+                break
+        yield
+
+
+def scheduled_sync_started() -> dt.datetime | None:
+    """When the scheduled sync that is running now started (whole seconds, like the run history),
+    or None if none is running (or the lock file can't be read)."""
+    held = PairLock(_SCHEDULED_SYNC)
+    try:
+        if not held.is_locked():
+            return None
+        return dt.datetime.fromtimestamp(int(os.path.getmtime(held.path)))
+    except OSError:  # the tray must keep working
+        return None
+
+
+def scheduled_sync_pairs() -> int:
+    """How many folder pairs the latest scheduled sync set out to sync; 0 if that isn't known.
+    Only readable once it has ended."""
+    try:
+        with open(PairLock(_SCHEDULED_SYNC).path, "rb") as f:
+            return int(f.read(20))
+    except (OSError, ValueError):
+        return 0
 
 
 @contextlib.contextmanager
